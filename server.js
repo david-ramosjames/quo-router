@@ -3497,10 +3497,8 @@ async function postViaBot(firm, channelId, text) {
   }
 }
 
-// How far back we hunt for an existing #lead-calls parent by phone. Matches the
-// follow-up sequence length — shorter than that and late signing SMS miss the
-// lead thread (Yolanda: lead Nov 10, SMS Nov 20 was outside the old 7-day window).
-const LEAD_THREAD_LOOKBACK_DAYS = 14;
+// How far back we hunt for an existing #lead-calls parent by phone.
+const LEAD_THREAD_LOOKBACK_DAYS = 7;
 
 async function fetchLeadChannelHistory(firm) {
   if (!firm.slackBotToken || !firm.slackLeadCallsChannelId) return [];
