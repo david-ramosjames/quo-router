@@ -3460,17 +3460,22 @@ async function postViaBot(firm, channelId, text) {
   }
 }
 
+// How far back we hunt for an existing #lead-calls parent by phone. Matches the
+// follow-up sequence length — shorter than that and late signing SMS miss the
+// lead thread (Yolanda: lead Nov 10, SMS Nov 20 was outside the old 7-day window).
+const LEAD_THREAD_LOOKBACK_DAYS = 14;
+
 async function fetchLeadChannelHistory(firm) {
   if (!firm.slackBotToken || !firm.slackLeadCallsChannelId) return [];
   const allMessages = [];
-  const sevenDaysAgo = Math.floor((Date.now() - 7 * 24 * 60 * 60 * 1000) / 1000);
+  const oldest = Math.floor((Date.now() - LEAD_THREAD_LOOKBACK_DAYS * 24 * 60 * 60 * 1000) / 1000);
   let cursor = "";
   try {
     do {
       const url = new URL("https://slack.com/api/conversations.history");
       url.searchParams.set("channel", firm.slackLeadCallsChannelId);
       url.searchParams.set("limit", "200");
-      url.searchParams.set("oldest", String(sevenDaysAgo));
+      url.searchParams.set("oldest", String(oldest));
       if (cursor) url.searchParams.set("cursor", cursor);
       const res = await fetch(url.toString(), {
         headers: { Authorization: `Bearer ${firm.slackBotToken}` },
@@ -3483,7 +3488,7 @@ async function fetchLeadChannelHistory(firm) {
       allMessages.push(...(json.messages || []));
       cursor = json.response_metadata?.next_cursor || "";
     } while (cursor);
-    console.log(`[${firm.id}][lead-thread] Fetched ${allMessages.length} total messages from lead-calls (7 days)`);
+    console.log(`[${firm.id}][lead-thread] Fetched ${allMessages.length} total messages from lead-calls (${LEAD_THREAD_LOOKBACK_DAYS} days)`);
     return allMessages;
   } catch (err) {
     console.error(`[${firm.id}][lead-thread] Error fetching history:`, err.message);
@@ -3611,13 +3616,29 @@ async function threadInLeadChannelIfMatch(firm, text, phoneFrom, phoneTo, { ment
   if (!firm.slackBotToken || !firm.slackLeadCallsChannelId) return null;
   const phones = [phoneFrom, phoneTo].filter(Boolean);
   let threadTs = null;
+  const searched = [];
   for (const phone of phones) {
     if (firm.phoneLines[phone]) continue;
+    // Quo contact renamed with a case number → signed/cased. Stop lead-calls
+    // threading; case channel handles them. Closed-client alerts use
+    // postLeadToSlack separately and are unchanged.
+    if (isExistingClient(firm, phone)) {
+      console.log(
+        `[${firm.id}][lead-thread] Skipping — contact has case number (${getContactName(firm, phone)}); case channel only`,
+      );
+      return null;
+    }
+    searched.push(phone);
     const messages = await fetchLeadChannelHistory(firm);
     threadTs = searchChannelHistoryForPhone(messages, phone);
     if (threadTs) break;
   }
-  if (!threadTs) return null;
+  if (!threadTs) {
+    console.log(
+      `[${firm.id}][lead-thread] No #lead-calls thread for ${searched.join(" / ") || "(no external phone)"} — skipping lead-calls post`,
+    );
+    return null;
+  }
   const finalText = insertMentionsAfterTitle(text, mentionUsers);
   try {
     const res = await fetch("https://slack.com/api/chat.postMessage", {
@@ -4511,6 +4532,9 @@ async function handleUnresolvedCall(firm, callId, cachedFrom, cachedTo, cachedDi
       leadPost = await postLeadToSlack(firm, CLOSED_CLIENT_PREFIX + intakeText, from, to,
         { threadRetry: false, mentionUsers: firm.leadThreadTagUsers });
       console.log(`[${firm.id}][call-check] Closed client — also sent to lead-calls`);
+    } else if (isExistingClient(firm, externalPhone)) {
+      // Signed/cased contact — case channel only (closed-client path above unchanged).
+      console.log(`[${firm.id}][call-check] Skipping lead-calls — contact has case number (${getContactName(firm, externalPhone)})`);
     } else if (isLeadIntakeLine(firm, from, to)) {
       // Missed call on Leads/Intake/RGV — always open/thread in #lead-calls.
       leadPost = await postLeadToSlack(firm, intakeText, from, to,
@@ -5409,6 +5433,8 @@ async function handleCalls(firm, req, res) {
         { threadRetry: false, mentionUsers: firm.leadThreadTagUsers });
       slackPermalink = leadPost?.permalink || null;
       console.log(`[${firm.id}][calls] Closed client — ALSO sent to lead-calls`);
+    } else if (isExistingClient(firm, externalPhone)) {
+      console.log(`[${firm.id}][calls] Skipping lead-calls — contact has case number (${getContactName(firm, externalPhone)}); case channel only`);
     } else if (isLeadIntakeLine(firm, from, to)) {
       leadPost = await postLeadToSlack(firm, intakeText, from, to,
         { mentionUsers: firm.leadThreadTagUsers });
