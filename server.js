@@ -760,6 +760,37 @@ function isSpanish(text) {
   return hasSpecialChars || wordCount >= 2;
 }
 
+const LANGUAGE_CALL_MIN_SECONDS = 60;
+
+/** Quo answered calls under 60s are often VMs — skip. Longer calls set en/es from the spoken text. */
+function preferredLanguageFromCall(summary, transcript, durationSeconds) {
+  if (durationSeconds != null && durationSeconds < LANGUAGE_CALL_MIN_SECONDS) return null;
+  const spoken = [transcript, summary].filter(Boolean).join("\n").trim();
+  if (spoken.length < 40) return null;
+  return isSpanish(spoken) ? "es" : "en";
+}
+
+function preferredLanguageFromSlackText(text) {
+  const body = String(text || "");
+  const labeled = body.match(/(?:^|\n)\s*>?\s*\*?\s*Language\s*:?\s*\*?\s*([^\n*]+)/i)?.[1]?.trim() || "";
+  if (/^(spanish|español|espanol)\b/i.test(labeled)) return "es";
+  if (/^(english|inglés|ingles)\b/i.test(labeled)) return "en";
+  if (/¿(?:qu[eé]|su|usted|tiene|quiere|cu[aá]ndo)|tipo de accidente|c[oó]mo se enter[oó]|referido por/i.test(body)
+      && !/what type of accident|were you responsible|when did the accident occur/i.test(body)) {
+    return "es";
+  }
+  if (/what type of accident|were you responsible|when did the accident occur|were you injured/i.test(body)
+      && !/¿(?:qu[eé]|su|usted)|tipo de accidente/i.test(body)) {
+    return "en";
+  }
+  const tracker = body.match(/To:\s*\*(?:<[^|>]*\|)?\s*([^*<>\n]+?)\s*>?\s*\*/i)?.[1]?.replace(/\s+/g, " ").trim() || "";
+  if (/call\s*ads?/i.test(tracker)) {
+    if (/(?:^|[\s\-_/(])ES(?:$|[\s\-_)/])/i.test(tracker) || /\bESPA[NÑ]OL\b/i.test(tracker)) return "es";
+    if (/(?:^|[\s\-_/(])EN(?:$|[\s\-_)/])/i.test(tracker) || /\bENGLISH\b/i.test(tracker)) return "en";
+  }
+  return null;
+}
+
 // Google's translate_a/single is the undocumented endpoint the Translate widget
 // uses — free, but rate-limited and frequently blocked from datacenter IPs, so
 // it fails intermittently. Fall back to the configured LLM (OpenAI here).
@@ -1789,9 +1820,10 @@ const NEVER_OPEN_LEAD_BUCKETS = new Set([
 
 async function recordClassifiedCall(firm, {
   phone, bucket, summary, quoLink, callId, handledBy, arrival, slackPermalink,
-  outbound = false,
+  outbound = false, preferredLanguage = null,
 }) {
   handledBy = taggableOwner(handledBy);
+  preferredLanguage = preferredLanguage === "en" || preferredLanguage === "es" ? preferredLanguage : null;
   if (!firm.caseDbUrl || !bucket) return;
   const phoneE164 = leadPhoneE164(phone);
   if (!phoneE164 && !callId) return;
@@ -1943,17 +1975,17 @@ async function recordClassifiedCall(firm, {
           `insert into public.leads (
              lead_date, phone, phone_e164, source_type, source_channel, lead_status, kind, arrival,
              summary, quo_link, intake_call_id, owner_name, slack_permalink,
-             grade, grade_reason, grade_source, follow_up, close_suggestion, screen_by
+             grade, grade_reason, grade_source, follow_up, close_suggestion, screen_by, preferred_language
            ) values (
              current_date, $1, $2, 'Call', 'Call', 'New', 'needs_info', $3,
              $4, $5, $6, $7, $8,
-             'C', $9, 'quo-router', true, 'decline', $7
+             'C', $9, 'quo-router', true, 'decline', $7, $10
            )
            on conflict (intake_call_id) do nothing
            returning id`,
           [
             phone || null, phoneE164, arrival || null, summaryText, quoLink || null, callId || null,
-            handledBy || null, slackPermalink || null, reason,
+            handledBy || null, slackPermalink || null, reason, preferredLanguage,
           ],
         );
         const id = inserted.rows[0]?.id;
@@ -2040,17 +2072,17 @@ async function recordClassifiedCall(firm, {
       `insert into public.leads (
          lead_date, phone, phone_e164, source_type, source_channel, lead_status, kind, arrival,
          summary, quo_link, intake_call_id, owner_name, slack_permalink,
-         grade_reason, follow_up, close_suggestion, screen_by
+         grade_reason, follow_up, close_suggestion, screen_by, preferred_language
        ) values (
          current_date, $1, $2, 'Call', 'Call', 'New', 'needs_info', $3,
          $4, $5, $6, $7, $8,
-         $9, true, 'not_a_lead', $7
+         $9, true, 'not_a_lead', $7, $10
        )
        on conflict (intake_call_id) do nothing
        returning id`,
       [
         phone || null, phoneE164, arrival || null, summaryText, quoLink || null, callId || null,
-        handledBy || null, slackPermalink || null, reason,
+        handledBy || null, slackPermalink || null, reason, preferredLanguage,
       ],
     );
     const id = inserted.rows[0]?.id;
@@ -2075,9 +2107,11 @@ async function recordLeadDecision(firm, {
   holdExclusion = false, outbound = false, callDurationSeconds = null,
 }) {
   handledBy = taggableOwner(handledBy);
+  const preferredLanguage = preferredLanguageFromCall(summary, transcript, callDurationSeconds);
   if (bucket) {
     await recordClassifiedCall(firm, {
       phone, bucket, summary, quoLink, callId, handledBy, arrival, slackPermalink, outbound,
+      preferredLanguage,
     });
     return null;
   }
@@ -2232,7 +2266,8 @@ Reasons are one short sentence each. Do not invent facts.`,
            desired_case = case when $16::boolean then true else desired_case end,
            desired_source = case when $16::boolean and desired_source is null then 'contract' else desired_source end,
            screen_by = coalesce(screen_by, $17),
-           intake_by = coalesce(intake_by, $18)
+           intake_by = coalesce(intake_by, $18),
+           preferred_language = coalesce(preferred_language, $19)
          where id = $1`,
         [
           existing.id, kind, arrival || null, summaryText, quoLink || null, handledBy || null,
@@ -2240,6 +2275,7 @@ Reasons are one short sentence each. Do not invent facts.`,
           sequence, detailLine, closeNow, newConsultDate, markDesired,
           // $17 / $18: first known screener, and intake when this call was the consult.
           handledBy || null, thisConsult ? (handledBy || null) : null,
+          preferredLanguage,
         ],
       );
       await suggestPriority(existing.id);
@@ -2282,7 +2318,7 @@ Reasons are one short sentence each. Do not invent facts.`,
          summary, case_detail, sequence, quo_link, intake_call_id, owner_name, slack_permalink,
          grade, grade_reason, grade_source, sentiment, sentiment_reason, sentiment_source, follow_up,
          close_reason, consultation_date, consultation, desired_case, desired_source,
-         screen_by, intake_by
+         screen_by, intake_by, preferred_language
        ) values (
          current_date, $1, $2, 'Call', 'Call', case when $16 then 'Lost' else 'New' end, $3, $4,
          $5, $14, $15, $6, $7, $8, $9,
@@ -2293,7 +2329,7 @@ Reasons are one short sentence each. Do not invent facts.`,
          $17, case when $17::date is null then null else 'quo-router' end,
          case when $18::boolean then true else null end,
          case when $18::boolean then 'contract' else null end,
-         $19, $20
+         $19, $20, $21
        )
        on conflict (intake_call_id) do nothing
        returning id`,
@@ -2303,6 +2339,7 @@ Reasons are one short sentence each. Do not invent facts.`,
         sentiment, score?.sentiment_reason || null, detailLine, sequence, closeNow,
         newConsultDate, markDesired,
         handledBy || null, thisConsult ? (handledBy || null) : null,
+        preferredLanguage,
       ],
     );
     const id = inserted.rows[0]?.id;

@@ -85,6 +85,28 @@ function firstEmail(text) {
   return String(text || "").match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0] ?? null;
 }
 
+/** Meta/TikTok/webchat Language field, Spanish form copy, or Call Ad tracker EN/ES. */
+function preferredLanguageFromText(text) {
+  const body = String(text || "");
+  const labeled = body.match(/(?:^|\n)\s*>?\s*\*?\s*Language\s*:?\s*\*?\s*([^\n*]+)/i)?.[1]?.trim() || "";
+  if (/^(spanish|español|espanol)\b/i.test(labeled)) return "es";
+  if (/^(english|inglés|ingles)\b/i.test(labeled)) return "en";
+  if (/¿(?:qu[eé]|su|usted|tiene|quiere|cu[aá]ndo)|tipo de accidente|c[oó]mo se enter[oó]|referido por/i.test(body)
+      && !/what type of accident|were you responsible|when did the accident occur/i.test(body)) {
+    return "es";
+  }
+  if (/what type of accident|were you responsible|when did the accident occur|were you injured/i.test(body)
+      && !/¿(?:qu[eé]|su|usted)|tipo de accidente/i.test(body)) {
+    return "en";
+  }
+  const tracker = body.match(/To:\s*\*(?:<[^|>]*\|)?\s*([^*<>\n]+?)\s*>?\s*\*/i)?.[1]?.replace(/\s+/g, " ").trim() || "";
+  if (/call\s*ads?/i.test(tracker)) {
+    if (/(?:^|[\s\-_/(])ES(?:$|[\s\-_)/])/i.test(tracker) || /\bESPA[NÑ]OL\b/i.test(tracker)) return "es";
+    if (/(?:^|[\s\-_/(])EN(?:$|[\s\-_)/])/i.test(tracker) || /\bENGLISH\b/i.test(tracker)) return "en";
+  }
+  return null;
+}
+
 function labeledValue(text, labels) {
   const pattern = new RegExp(
     `(?:^|\\n)\\s*(?:[•\\-*]\\s*)*\\*?\\s*(?:${labels.join("|")})\\s*:?\\s*\\*?\\s*:?\\s*([^\\n]+)`,
@@ -297,6 +319,7 @@ export async function absorbLeadChannel(firm, deps) {
       const facts = formFacts(text);
       const clientName = facts.name && !matchStaff(facts.name, staff) ? facts.name : null;
 
+      const preferredLanguage = preferredLanguageFromText(text);
       if (existing) {
         await client.query(
           `update public.leads set
@@ -310,12 +333,13 @@ export async function absorbLeadChannel(firm, deps) {
              slack_message_ts = coalesce(slack_message_ts, $9),
              lead_name = coalesce(nullif(nullif(btrim(lead_name), ''), 'null'), $10),
              case_type = coalesce(nullif(nullif(btrim(case_type), ''), 'null'), $11),
-             lead_source = coalesce(nullif(btrim(lead_source), ''), $12)
+             lead_source = coalesce(nullif(btrim(lead_source), ''), $12),
+             preferred_language = coalesce(preferred_language, $13)
            where id = $1`,
           [
             existing.id, caseDetail, Boolean(closed), sequence, kind,
             firstEmail(text), phoneE164, channelId, message.ts,
-            clientName, facts.accident, facts.source,
+            clientName, facts.accident, facts.source, preferredLanguage,
           ],
         );
         await saveFormIntake(client, existing.id, clientName, facts.accident, phoneE164, firstEmail(text));
@@ -336,16 +360,16 @@ export async function absorbLeadChannel(firm, deps) {
       const inserted = await client.query(
         `insert into public.leads (
            lead_date, lead_name, phone, phone_e164, email, case_type, lead_source, source_channel, lead_status, kind, arrival,
-           case_detail, sequence, follow_up, slack_channel_id, slack_message_ts
+           case_detail, sequence, follow_up, slack_channel_id, slack_message_ts, preferred_language
          ) values (
            current_date, $9, $1, $1, $2, $10, $11, $12, 'New', $3, $13,
-           $4, $5, $6, $7, $8
+           $4, $5, $6, $7, $8, $14
          )
          returning id`,
         [
           phoneE164, firstEmail(text), kind, caseDetail, sequence,
           sequence !== "stop", channelId, message.ts, clientName, facts.accident, facts.source,
-          callNotice ? "Call" : "Web form", callNotice ? "human_call" : "form",
+          callNotice ? "Call" : "Web form", callNotice ? "human_call" : "form", preferredLanguage,
         ],
       );
       const id = inserted.rows[0]?.id || null;
