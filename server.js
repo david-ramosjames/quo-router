@@ -28,9 +28,9 @@ import {
   nextLeadCallsAssignees,
   nextLegalAssistantAssignees,
   nextWebformAssignees,
-  nextAfterHoursAssignees,
+  nextOffHoursAssignees,
   formatCallbackRequest,
-  formatAfterHoursCallbackRequest,
+  formatOffHoursCallbackRequest,
   formatManagerEscalation,
   replyMeansStop,
   reactionMeansStop,
@@ -4402,24 +4402,25 @@ function startCallbackEscalation(firm, {
   if (!firm.slackBotToken) return false;
 
   // Daytime ladder is Mon–Fri 7am–6pm. Outside that, webform/chat still need
-  // Jackie (after-hours) tagged — do not silent-skip those leads.
+  // coverage tagged — Weekend (Sat/Sun 8:30–6:30) or After Hours (evenings).
   if (!isBusinessHours(cfg)) {
     if (lane !== "webform") {
       console.log(`[${firm.id}][callback-esc] Skip ${lane} — outside business hours`);
       return false;
     }
-    const pick = nextAfterHoursAssignees(firm, snapshot);
-    if (pick.kind !== "after_hours" || !pick.people?.length) {
-      console.log(`[${firm.id}][callback-esc] Skip webform — outside hours, no after-hours staff`);
+    const pick = nextOffHoursAssignees(firm, snapshot);
+    if ((pick.kind !== "after_hours" && pick.kind !== "weekend") || !pick.people?.length) {
+      console.log(`[${firm.id}][callback-esc] Skip webform — outside hours, no weekend/after-hours staff`);
       return false;
     }
-    const text = formatAfterHoursCallbackRequest(pick.people);
+    const text = formatOffHoursCallbackRequest(pick);
+    const label = pick.kind === "weekend" ? "Weekend" : "After-hours";
     console.log(
-      `[${firm.id}][callback-esc] After-hours webform tag for ${phone || "unknown"} `
+      `[${firm.id}][callback-esc] ${label} webform tag for ${phone || "unknown"} `
       + `→ ${pick.people.map((p) => p.name || p.slackUserId).join(", ")}`,
     );
     slackPostMessage(firm, { channel: channelId, text, threadTs: parentTs }).catch((err) =>
-      console.error(`[${firm.id}][callback-esc] after-hours post error:`, err.message),
+      console.error(`[${firm.id}][callback-esc] ${pick.kind} post error:`, err.message),
     );
     return true;
   }

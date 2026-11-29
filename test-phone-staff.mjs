@@ -11,6 +11,7 @@ import {
   parsePhoneDutyTopic,
   resolvePhoneDutyRoster,
   applyDutyTopicFilter,
+  isWeekendCoverageHours,
   dutySlackUserIdsFromSnapshot,
   summarizeAvailabilityMisses,
   noticeGroups,
@@ -286,12 +287,17 @@ const leadsMiss = noticeGroups(
 assert.ok(leadsMiss.accountable.some((r) => r.slackUserId === "UROM333"));
 
 const topic = parsePhoneDutyTopic(
-  "Inbound @Andrea Alvarado | Outbound @Roman | Attorney @Michael Tucker | LAs @Liz Abad-Cruz @Stephany Guerra @Claudia Chang @Valeria Flores",
+  "Inbound @Andrea Alvarado | Outbound @Roman | Attorney @Michael Tucker | LAs @Liz Abad-Cruz @Stephany Guerra @Claudia Chang @Valeria Flores | Weekend @Pat Weekend | After Hours @Jackie",
 );
 assert.deepEqual(topic.inbound, ["Andrea Alvarado"]);
 assert.deepEqual(topic.outbound, ["Roman"]);
 assert.deepEqual(topic.attorney, ["Michael Tucker"]);
 assert.deepEqual(topic.las, ["Liz Abad-Cruz", "Stephany Guerra", "Claudia Chang", "Valeria Flores"]);
+assert.deepEqual(topic.weekend, ["Pat Weekend"]);
+assert.deepEqual(topic.afterHours, ["Jackie"]);
+assert.equal(isWeekendCoverageHours(new Date("2026-11-28T16:00:00Z")), true); // Sat 10am CT
+assert.equal(isWeekendCoverageHours(new Date("2026-11-28T01:00:00Z")), false); // Fri 7pm CT
+assert.equal(isWeekendCoverageHours(new Date("2026-11-29T01:00:00Z")), false); // Sat 7pm CT
 
 const claudiaAliasRoster = resolvePhoneDutyRoster(topic, {}, roleParsed.concat([
   { name: "Andrea Alvarado", slackUserId: "UAND111", ringLineLabels: ["Leads", "RGV", "Intake"] },

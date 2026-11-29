@@ -24,6 +24,9 @@ const ANSWER_POLL_RING_MAX_MS = 3 * 60_000;
 /** Keep polling in-progress calls so we clear on-call when they end. */
 const ANSWER_POLL_IN_PROGRESS_MAX_MS = 4 * 60 * 60_000;
 export const DEFAULT_PHONE_STAFF_TZ = "America/Chicago";
+/** Sat/Sun daytime coverage window (topic "Weekend") — 8:30am–6:30pm local. */
+export const WEEKEND_COVERAGE_START_MIN = 8 * 60 + 30;
+export const WEEKEND_COVERAGE_END_MIN = 18 * 60 + 30;
 
 const DAY_INDEX = {
   su: 0, sun: 0, sunday: 0,
@@ -509,6 +512,13 @@ export function hoursAreConfigured(staff) {
 
 export function isOfficeCovered(staff, now) {
   return (staff || []).some((p) => p.windows?.length && isOnShift(p, now));
+}
+
+/** Sat/Sun 8:30am–6:30pm in the given timezone — weekend topic coverage. */
+export function isWeekendCoverageHours(now = new Date(), tz = DEFAULT_PHONE_STAFF_TZ) {
+  const { day, minutes } = zonedDayMinutes(now, tz);
+  if (day !== 0 && day !== 6) return false;
+  return minutes >= WEEKEND_COVERAGE_START_MIN && minutes < WEEKEND_COVERAGE_END_MIN;
 }
 
 export function blockingStatusReason(statusText, statusEmoji) {
@@ -1033,15 +1043,35 @@ function splitTopicSections(topic) {
   return parts;
 }
 
+function topicSectionKey(label) {
+  const key = String(label || "").toLowerCase().replace(/[\s_-]+/g, "");
+  if (key === "inbound") return "inbound";
+  if (key === "outbound") return "outbound";
+  if (key === "attorney") return "attorney";
+  if (key === "las" || key === "la") return "las";
+  if (key === "weekend") return "weekend";
+  if (key === "afterhours") return "afterHours";
+  return null;
+}
+
 export function parsePhoneDutyTopic(topic) {
-  const empty = { inbound: [], outbound: [], attorney: [], las: [], raw: String(topic || "") };
+  const empty = {
+    inbound: [],
+    outbound: [],
+    attorney: [],
+    las: [],
+    weekend: [],
+    afterHours: [],
+    raw: String(topic || ""),
+  };
   if (!topic || !String(topic).trim()) return empty;
 
   const sections = {};
   for (const part of splitTopicSections(topic)) {
-    const m = part.trim().match(/^(inbound|outbound|attorney|las)\s*:?\s*(.*)$/i);
+    const m = part.trim().match(/^(inbound|outbound|attorney|las|la|weekend|after\s*-?\s*hours)\s*:?\s*(.*)$/i);
     if (!m) continue;
-    const key = m[1].toLowerCase() === "las" ? "las" : m[1].toLowerCase();
+    const key = topicSectionKey(m[1]);
+    if (!key) continue;
     sections[key] = extractTopicMentions(m[2] || "");
   }
   return {
@@ -1049,6 +1079,8 @@ export function parsePhoneDutyTopic(topic) {
     outbound: sections.outbound || [],
     attorney: sections.attorney || [],
     las: sections.las || [],
+    weekend: sections.weekend || [],
+    afterHours: sections.afterHours || [],
     raw: String(topic),
   };
 }
@@ -1129,13 +1161,18 @@ export function resolvePhoneDutyRoster(parsed, slackUsers, phoneStaff = []) {
   const outbound = resolveList(parsed?.outbound);
   const attorney = resolveList(parsed?.attorney);
   const las = resolveList(parsed?.las);
+  const weekend = resolveList(parsed?.weekend);
+  const afterHours = resolveList(parsed?.afterHours);
   // Outbound staff (e.g. Roman) still answer/tag on inbound misses when free.
-  const answerIds = new Set([...inbound, ...outbound, ...las]);
+  // Weekend topic people are on the daytime answer roster for Sat/Sun shifts.
+  const answerIds = new Set([...inbound, ...outbound, ...las, ...weekend]);
   return {
     inbound,
     outbound,
     attorney,
     las,
+    weekend,
+    afterHours,
     answerIds,
     hasRoster: answerIds.size > 0,
   };
@@ -1198,15 +1235,36 @@ function dutySectionForId(roster, slackUserId) {
   if ((roster?.inbound || []).some((x) => String(x).toUpperCase() === id)) return "inbound";
   if ((roster?.outbound || []).some((x) => String(x).toUpperCase() === id)) return "outbound";
   if ((roster?.las || []).some((x) => String(x).toUpperCase() === id)) return "las";
+  if ((roster?.weekend || []).some((x) => String(x).toUpperCase() === id)) return "weekend";
+  if ((roster?.afterHours || []).some((x) => String(x).toUpperCase() === id)) return "after_hours";
   if ((roster?.attorney || []).some((x) => String(x).toUpperCase() === id)) return "attorney";
   return null;
 }
 
 export function applyDutyTopicFilter(rows, roster, { enforce = true } = {}) {
-  if (!enforce || !roster?.hasRoster) return rows || [];
+  const annotate = (row) => {
+    if (row.afterHoursDuty || row.state === "after_hours") {
+      return { ...row, dutySection: "after_hours" };
+    }
+    const dutySection = dutySectionForId(roster, row.slackUserId);
+    if (dutySection && dutySection !== "attorney") {
+      return { ...row, dutySection };
+    }
+    return row;
+  };
+
+  // Always label Weekend / After Hours from the topic for tags + metrics, even
+  // when we're not enforcing the weekday Inbound/LAs roster.
+  if (!enforce || !roster?.hasRoster) {
+    return (rows || []).map(annotate);
+  }
   return (rows || []).map((row) => {
-    if (row.afterHoursDuty || row.state === "after_hours") return row;
-    if (row.state === "off_shift" || row.state === "unknown") return row;
+    if (row.afterHoursDuty || row.state === "after_hours") {
+      return { ...row, dutySection: "after_hours" };
+    }
+    if (row.state === "off_shift" || row.state === "unknown") {
+      return annotate(row);
+    }
     const id = String(row.slackUserId || "").toUpperCase();
     const dutySection = dutySectionForId(roster, id);
     if (roster.answerIds.has(id)) {
@@ -1289,8 +1347,9 @@ export async function snapshotPhoneStaffAvailability(firm, {
   if (topic != null) {
     console.log(
       `[${firm.id}][phone-staff] duty topic roster inbound=${roster.inbound.length} ` +
-      `las=${roster.las.length} answerIds=${roster.answerIds.size} enforce=${enforce}` +
-      (topic ? ` raw="${String(topic).slice(0, 120)}"` : ""),
+      `las=${roster.las.length} weekend=${roster.weekend.length} afterHours=${roster.afterHours.length} ` +
+      `answerIds=${roster.answerIds.size} enforce=${enforce}` +
+      (topic ? ` raw="${String(topic).slice(0, 160)}"` : ""),
     );
   } else {
     console.warn(`[${firm.id}][phone-staff] duty topic unavailable — not filtering by roster`);
@@ -1308,6 +1367,10 @@ function warningName(row, { mention = false } = {}) {
   const notes = [];
   if (row.state === "inactive") notes.push("inactive");
   if (row.dutySection === "outbound") notes.push("outbound");
+  else if (row.dutySection === "weekend") notes.push("weekend");
+  else if (row.dutySection === "after_hours" || row.afterHoursDuty || row.state === "after_hours") {
+    notes.push("after hours");
+  }
   const who = notes.length ? `${base} (${notes.join(", ")})` : base;
   // :warning: (not a green check) — these people should have answered.
   return `:warning: ${who}`;

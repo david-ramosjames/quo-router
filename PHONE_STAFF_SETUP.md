@@ -148,9 +148,10 @@ The Daily Call Report will then include **Available but did not answer** totals 
 3. End the call → status should clear / restore.
 4. Miss a test call during a listed person's scheduled hours. The staff list is added only on **#lead-calls** and **#legalassistant-phone**, with names and check marks (no @ except Jackie after hours). During business hours the router also posts **@person Please call back now** in that thread and escalates every 50s. Mark people `la primary`, `la secondary`, or `intake` in Phone Staff, and set Managers (Jon / Jaymie) under Callback escalation. #missed-calls and #sona-calls stay as the plain call notice.
 5. Set the **#legalassistant-phone** (or #lead-calls) channel topic each day to the duty roster, e.g.  
-   `Inbound @Andrea Alvarado | Outbound @Roman | Attorney @Michael Tucker | LAs @Liz Abad-Cruz @Stephany Guerra @Claudia Chang @Valeria Flores`  
+   `Inbound @Andrea Alvarado | Outbound @Roman | Attorney @Erin | LAs @Claudia @Liz Abad-Cruz @Stephany Guerra @Jissela Calix | Weekend @Name | After Hours @Jackie`  
    Prefer `@Claudia Chang` (or `@Claudia`) and `@Valeria Flores` — not bare `@Valeria`.  
-   Missed/Sona ask Inbound + Outbound + LAs; web forms ask **Outbound → Inbound → LAs** (then managers).
+   Missed/Sona ask Inbound + Outbound + LAs (+ Weekend when on a Sat/Sun shift); web forms ask **Outbound → Inbound → LAs** (then managers) Mon–Fri 7–6.  
+   **Weekend** (Sat/Sun 8:30am–6:30pm) and **After Hours** (evenings every night) are used for off-hours webform tags and availability metrics — Jackie stays After Hours only; the weekend hire covers Sat/Sun daytime.
 6. **Web form / chat callbacks** — follow-up-text detects the form post and calls  
    `POST /api/firms/:firmId/callback-escalation/start` with `lane=webform`. Quo-router then tags one person every **2 minutes**, then Managers. On follow-up-text set `QUO_ROUTER_URL`, `QUO_ROUTER_FIRM_ID`, and `QUO_ROUTER_REPORT_TOKEN` (same token as the report API).
 7. Check router logs for `[phone-staff]` / `[callback-esc]` lines.
@@ -165,7 +166,8 @@ For each configured phone-staff member at the moment of a missed or Sona call:
 |-------|---------|
 | ✅ Slack-active, on shift, on today's topic (Inbound/LAs), no blocking status, not on a call | Yes (tagged first) |
 | 💤 inactive/offline during their shift, on today's topic | Counts as Available Missed; shown with :warning: (inactive); callback-tagged last |
-| 🌙 after-hours person, and nobody's shift covers this moment | Yes |
+| 🌙 After Hours topic / after-hours person, and nobody's shift covers this moment (evenings) | Yes |
+| 📅 Weekend topic person on their Sat/Sun 8:30–6:30 shift | Yes |
 | 📋 on phone staff but not on today's Inbound/LAs topic | No (shown :no_entry_sign:; not tagged; not counted) |
 | 📤 listed under Outbound on today's topic | Yes when free (shown as available, labeled outbound) |
 | ⚖️ listed under Attorney on today's topic | No (shown as attorney today) |

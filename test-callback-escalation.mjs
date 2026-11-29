@@ -6,8 +6,12 @@ import {
   nextLegalAssistantAssignees,
   nextWebformAssignees,
   nextAfterHoursAssignees,
+  nextWeekendAssignees,
+  nextOffHoursAssignees,
   formatCallbackRequest,
   formatAfterHoursCallbackRequest,
+  formatWeekendCallbackRequest,
+  formatOffHoursCallbackRequest,
   formatManagerEscalation,
   replyMeansStop,
   reactionMeansStop,
@@ -225,5 +229,33 @@ assert.equal(afterHoursPick.people[0].slackUserId, "UJAC");
 assert.match(formatAfterHoursCallbackRequest(afterHoursPick.people), /After-hours/);
 assert.match(formatAfterHoursCallbackRequest(afterHoursPick.people), /<@UJAC>/);
 assert.equal(isBusinessHours(cfg, new Date("2026-11-12T00:56:00Z")), false); // Wed 6:56pm CT
+
+const weekendSnap = [
+  { name: "Pat", slackUserId: "UPAT", state: "available", dutySection: "weekend" },
+  { name: "Jackie", slackUserId: "UJAC", state: "off_shift", afterHoursDuty: false },
+];
+const weekendPick = nextWeekendAssignees(afterHoursFirm, weekendSnap);
+assert.equal(weekendPick.kind, "weekend");
+assert.equal(weekendPick.people[0].slackUserId, "UPAT");
+assert.match(formatWeekendCallbackRequest(weekendPick.people), /Weekend coverage/);
+assert.match(formatOffHoursCallbackRequest(weekendPick), /Weekend coverage/);
+
+const satMorning = new Date("2026-11-28T16:00:00Z"); // Sat 10am CT
+const offHoursWeekend = nextOffHoursAssignees(
+  { ...afterHoursFirm, callbackEscalation: cfg },
+  weekendSnap,
+  satMorning,
+);
+assert.equal(offHoursWeekend.kind, "weekend");
+assert.equal(offHoursWeekend.people[0].slackUserId, "UPAT");
+
+const satEvening = new Date("2026-11-29T01:00:00Z"); // Sat 7pm CT
+const offHoursNight = nextOffHoursAssignees(
+  { ...afterHoursFirm, callbackEscalation: cfg },
+  [{ name: "Jackie", slackUserId: "UJAC", state: "after_hours", afterHoursDuty: true }],
+  satEvening,
+);
+assert.equal(offHoursNight.kind, "after_hours");
+assert.equal(offHoursNight.people[0].slackUserId, "UJAC");
 
 console.log("test-callback-escalation: ok");

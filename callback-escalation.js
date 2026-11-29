@@ -8,6 +8,7 @@ import {
   zonedDayMinutes,
   countsTowardAvailableMissed,
   personRingsOnLine,
+  isWeekendCoverageHours,
 } from "./phone-staff.js";
 
 export const DEFAULT_ESCALATION_INTERVAL_SECONDS = 50;
@@ -308,12 +309,52 @@ export function formatCallbackRequest(people) {
 }
 
 /**
- * After-hours coverage (Jackie): one tag, no ladder. Used for webform/chat
- * leads that arrive outside Mon–Fri 7am–6pm when the daytime ladder is off.
+ * Outside Mon–Fri 7am–6pm: weekend daytime (Sat/Sun 8:30–6:30) uses topic
+ * Weekend coverage; evenings use After Hours (Jackie). One tag, no ladder.
+ */
+export function nextOffHoursAssignees(firm, snapshot = [], now = new Date()) {
+  const tz = firm.callbackEscalation?.timezone || DEFAULT_PHONE_STAFF_TZ;
+  if (isWeekendCoverageHours(now, tz)) {
+    const weekend = nextWeekendAssignees(firm, snapshot);
+    if (weekend.people.length) return weekend;
+  }
+  return nextAfterHoursAssignees(firm, snapshot);
+}
+
+/** Sat/Sun daytime: people on shift / listed under topic Weekend. */
+export function nextWeekendAssignees(firm, snapshot = []) {
+  const fromSnap = (snapshot || []).filter((r) => {
+    if (r.afterHoursDuty || r.state === "after_hours" || r.state === "off_shift" || r.state === "off_topic") {
+      return false;
+    }
+    if (r.dutySection === "weekend") return r.state === "available" || r.state === "inactive";
+    return r.state === "available" || r.state === "inactive";
+  });
+  const weekendOnly = fromSnap.filter((r) => r.dutySection === "weekend");
+  const pool = weekendOnly.length ? weekendOnly : fromSnap;
+  if (pool.length) {
+    const people = pool.map((r) => ({
+      name: r.name || r.slackUserId,
+      slackUserId: r.slackUserId,
+      role: "weekend",
+      state: r.state,
+    }));
+    return {
+      kind: "weekend",
+      people,
+      usedIds: people.map((p) => p.slackUserId),
+    };
+  }
+  return { kind: "done", people: [], usedIds: [] };
+}
+
+/**
+ * After-hours coverage (Jackie / topic After Hours): evenings every night.
+ * Prefer snapshot after-hours duty, then phoneStaff after-hours flag.
  */
 export function nextAfterHoursAssignees(firm, snapshot = []) {
   const fromSnap = (snapshot || []).filter(
-    (r) => r.state === "after_hours" || r.afterHoursDuty,
+    (r) => r.state === "after_hours" || r.afterHoursDuty || r.dutySection === "after_hours",
   );
   if (fromSnap.length) {
     const people = fromSnap.map((r) => ({
@@ -345,6 +386,15 @@ export function nextAfterHoursAssignees(firm, snapshot = []) {
   };
 }
 
+export function formatWeekendCallbackRequest(people) {
+  if (!people?.length) return "";
+  const lines = people.map(
+    (p) => `:calendar: <@${p.slackUserId}> Weekend coverage — please call this lead back`,
+  );
+  lines.push(CALLBACK_STOP_HINT);
+  return lines.join("\n");
+}
+
 export function formatAfterHoursCallbackRequest(people) {
   if (!people?.length) return "";
   const lines = people.map(
@@ -352,6 +402,11 @@ export function formatAfterHoursCallbackRequest(people) {
   );
   lines.push(CALLBACK_STOP_HINT);
   return lines.join("\n");
+}
+
+export function formatOffHoursCallbackRequest(pick) {
+  if (pick?.kind === "weekend") return formatWeekendCallbackRequest(pick.people);
+  return formatAfterHoursCallbackRequest(pick?.people);
 }
 
 export function formatManagerEscalation(people, message) {
