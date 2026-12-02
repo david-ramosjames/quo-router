@@ -14,6 +14,7 @@ import {
   formatOffHoursCallbackRequest,
   formatManagerEscalation,
   replyMeansStop,
+  replyMeansBusy,
   reactionMeansStop,
   WEBFORM_ESCALATION_INTERVAL_SECONDS,
 } from "./callback-escalation.js";
@@ -229,6 +230,12 @@ assert.equal(afterHoursPick.people[0].slackUserId, "UJAC");
 assert.match(formatAfterHoursCallbackRequest(afterHoursPick.people), /After-hours/);
 assert.match(formatAfterHoursCallbackRequest(afterHoursPick.people), /<@UJAC>/);
 assert.equal(isBusinessHours(cfg, new Date("2026-11-12T00:56:00Z")), false); // Wed 6:56pm CT
+
+assert.equal(replyMeansBusy("already on a call"), true);
+assert.equal(replyMeansBusy("I'm on a call"), true);
+assert.equal(replyMeansBusy("busy"), true);
+assert.equal(replyMeansStop("already on a call"), false);
+assert.equal(replyMeansBusy("handling"), false);
 
 const weekendSnap = [
   { name: "Pat", slackUserId: "UPAT", state: "available", dutySection: "weekend" },

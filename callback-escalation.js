@@ -16,6 +16,8 @@ export const DEFAULT_ESCALATION_INTERVAL_SECONDS = 50;
 export const WEBFORM_ESCALATION_INTERVAL_SECONDS = 120;
 
 const STOP_REPLY = /\b(handling|not needed|calling)\b/i;
+/** Replier is busy — skip them on later tags, but keep escalating to others. */
+const BUSY_REPLY = /\b(already\s+)?(on\s+a\s+call|in\s+a\s+call|on\s+the\s+phone)\b|\b(busy|tied\s+up)\b/i;
 const CHECK_REACTIONS = new Set([
   "white_check_mark",
   "heavy_check_mark",
@@ -26,13 +28,22 @@ const CHECK_REACTIONS = new Set([
 export const CALLBACK_STOP_HINT =
   `_React :white_check_mark: or reply *handling* / *on it* if you're taking this — that stops further tags._`;
 
+function isOurEscalationHint(text) {
+  const raw = String(text || "");
+  return /stops further tags/i.test(raw) || /please call back now/i.test(raw);
+}
+
 /** True when a human reply means stop escalating (ignore our own hint text). */
 export function replyMeansStop(text) {
-  const raw = String(text || "");
-  // Our own instruction line contains words like "handling" — never treat it as a stop.
-  if (/stops further tags/i.test(raw)) return false;
-  if (/please call back now/i.test(raw)) return false;
-  return STOP_REPLY.test(raw);
+  if (isOurEscalationHint(text)) return false;
+  return STOP_REPLY.test(String(text || ""));
+}
+
+/** True when a human reply means "I'm busy — don't tag me again". */
+export function replyMeansBusy(text) {
+  if (isOurEscalationHint(text)) return false;
+  if (replyMeansStop(text)) return false;
+  return BUSY_REPLY.test(String(text || ""));
 }
 
 export function normalizeCallbackEscalation(raw = {}) {

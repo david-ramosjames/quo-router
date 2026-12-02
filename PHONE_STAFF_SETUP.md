@@ -112,6 +112,8 @@ Or in `firms.json`:
 
 Without `quoUserId`, that person still gets tagged on missed/Sona (via Slack presence), but their Slack status will **not** auto-update when they answer.
 
+If two people share one Quo seat (e.g. Roman and Jackie both mapped to `Legal Assistant`), the router marks **both** Slack users busy when that seat is on a call. Prefer a unique Quo user ID per person when possible. Replies like “already on a call” / “busy” skip that person on later tags without stopping the whole ladder.
+
 ### 8. Enable report counts (for quo-lead-review)
 
 1. Ensure `DATABASE_URL` is set on quo-router (events are stored in Postgres).

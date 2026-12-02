@@ -508,6 +508,23 @@ assert.deepEqual(
   assert.equal(onCallSlackUserIds(firm).size, 0);
 }
 
+// Shared Quo seat: one US id mapped to Roman + Jackie → both marked on_call.
+{
+  const firm = {
+    id: "test",
+    phoneStaff: [
+      { name: "Roman", slackUserId: "UROM", quoUserId: "USLEGAL" },
+      { name: "Jackie", slackUserId: "UJAC", quoUserId: "USLEGAL" },
+    ],
+    onCallByCallId: new Map(),
+  };
+  await markPhoneStaffOnCall(firm, { callId: "ACshared1", answeredBy: "USLEGAL" });
+  const onCall = onCallSlackUserIds(firm);
+  assert.equal(onCall.has("UROM"), true);
+  assert.equal(onCall.has("UJAC"), true);
+  await clearSlackOnCallStatus(firm, "ACshared1");
+}
+
 // Active-call sync: Quo says Stephany is on an in-progress call → mark her.
 {
   const firm = {

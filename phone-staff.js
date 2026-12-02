@@ -135,7 +135,26 @@ export function normalizePhoneStaff(config) {
       timezone: entry.timezone || tzDefault || (schedule.windows.length || afterHours ? DEFAULT_PHONE_STAFF_TZ : null),
     });
   }
+  warnDuplicateQuoUserIds(out, config?.id || config?.firmId || "firm");
   return out;
+}
+
+/** Shared Quo logins are OK, but log them — on-call must mark every mapped person. */
+function warnDuplicateQuoUserIds(staff, firmId) {
+  const byQuo = new Map();
+  for (const p of staff || []) {
+    if (!p?.quoUserId || p.scheduleError) continue;
+    const id = String(p.quoUserId);
+    if (!byQuo.has(id)) byQuo.set(id, []);
+    byQuo.get(id).push(p.name || p.slackUserId);
+  }
+  for (const [quoId, names] of byQuo) {
+    if (names.length < 2) continue;
+    console.warn(
+      `[${firmId}][phone-staff] Quo user ${quoId} is mapped to ${names.length} people (${names.join(", ")}). ` +
+        `All of them will be treated as on a call when that seat is busy.`,
+    );
+  }
 }
 
 function normalizeLabelList(raw) {
@@ -662,9 +681,15 @@ export function extractLiveActorIdsFromCall(call, { direction } = {}) {
 }
 
 export function findPhoneStaffByQuoUser(firm, quoUserId) {
-  if (!quoUserId) return null;
+  const all = findAllPhoneStaffByQuoUser(firm, quoUserId);
+  return all[0] || null;
+}
+
+/** Every Phone Staff row mapped to this Quo seat (shared logins → multiple people). */
+export function findAllPhoneStaffByQuoUser(firm, quoUserId) {
+  if (!quoUserId) return [];
   const id = String(quoUserId);
-  return (firm.phoneStaff || []).find((p) => p.quoUserId && p.quoUserId === id) || null;
+  return (firm.phoneStaff || []).filter((p) => p.quoUserId && p.quoUserId === id);
 }
 
 export function findPhoneStaffBySlackUser(firm, slackUserId) {
@@ -890,12 +915,16 @@ export async function markPhoneStaffOnCall(firm, { callId, answeredBy, userId = 
   let any = false;
   const missing = [];
   for (const candidate of candidates) {
-    const person = findPhoneStaffByQuoUser(firm, candidate);
-    if (!person) {
+    const people = findAllPhoneStaffByQuoUser(firm, candidate);
+    if (!people.length) {
       missing.push(candidate);
       continue;
     }
-    if (await setSlackOnCallStatus(firm, person.slackUserId, { callId })) any = true;
+    // Shared Quo seats (e.g. Legal Assistant → Roman + Jackie): mark every
+    // mapped Slack user busy so we do not callback-tag someone on that login.
+    for (const person of people) {
+      if (await setSlackOnCallStatus(firm, person.slackUserId, { callId })) any = true;
+    }
   }
   if (missing.length && !any) {
     const mapped = (firm.phoneStaff || []).map((p) => `${p.name}:${p.quoUserId || "(no quo id)"}`).join(", ");

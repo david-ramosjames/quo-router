@@ -33,6 +33,7 @@ import {
   formatOffHoursCallbackRequest,
   formatManagerEscalation,
   replyMeansStop,
+  replyMeansBusy,
   reactionMeansStop,
   bumpRotation,
   WEBFORM_ESCALATION_INTERVAL_SECONDS,
@@ -4139,23 +4140,29 @@ async function ensureSlackBotUserId(firm) {
   return firm.slackBotUserId || null;
 }
 
+async function fetchEscalationThreadReplies(firm, channelId, parentTs) {
+  if (!firm.slackBotToken || !channelId || !parentTs) return [];
+  const url = new URL("https://slack.com/api/conversations.replies");
+  url.searchParams.set("channel", channelId);
+  url.searchParams.set("ts", parentTs);
+  url.searchParams.set("limit", "200");
+  const res = await fetch(url.toString(), {
+    headers: { Authorization: `Bearer ${firm.slackBotToken}` },
+  });
+  const json = await res.json();
+  if (!json.ok) {
+    console.warn(`[${firm.id}][callback-esc] conversations.replies failed: ${json.error}`);
+    return [];
+  }
+  return json.messages || [];
+}
+
 async function threadHasStopSignal(firm, channelId, parentTs) {
-  if (!firm.slackBotToken || !channelId || !parentTs) return false;
   try {
-    const url = new URL("https://slack.com/api/conversations.replies");
-    url.searchParams.set("channel", channelId);
-    url.searchParams.set("ts", parentTs);
-    url.searchParams.set("limit", "200");
-    const res = await fetch(url.toString(), {
-      headers: { Authorization: `Bearer ${firm.slackBotToken}` },
-    });
-    const json = await res.json();
-    if (!json.ok) {
-      console.warn(`[${firm.id}][callback-esc] conversations.replies failed: ${json.error}`);
-      return false;
-    }
+    const messages = await fetchEscalationThreadReplies(firm, channelId, parentTs);
+    if (!messages.length) return false;
     const botId = await ensureSlackBotUserId(firm);
-    for (const msg of json.messages || []) {
+    for (const msg of messages) {
       // Parent message is included as messages[0]; only thread replies count.
       if (msg.ts && parentTs && String(msg.ts) === String(parentTs)) continue;
       const fromBot = botId && msg.user && String(msg.user) === String(botId);
@@ -4177,6 +4184,25 @@ async function threadHasStopSignal(firm, channelId, parentTs) {
     console.warn(`[${firm.id}][callback-esc] stop-signal check failed:`, err.message);
     return false;
   }
+}
+
+/** Slack user IDs who replied that they're busy / on a call — skip on later tags. */
+async function threadBusyReplierIds(firm, channelId, parentTs) {
+  const ids = new Set();
+  try {
+    const messages = await fetchEscalationThreadReplies(firm, channelId, parentTs);
+    if (!messages.length) return ids;
+    const botId = await ensureSlackBotUserId(firm);
+    for (const msg of messages) {
+      if (msg.ts && parentTs && String(msg.ts) === String(parentTs)) continue;
+      if (botId && msg.user && String(msg.user) === String(botId)) continue;
+      if (!msg.user || !replyMeansBusy(msg.text || "")) continue;
+      ids.add(String(msg.user));
+    }
+  } catch (err) {
+    console.warn(`[${firm.id}][callback-esc] busy-reply check failed:`, err.message);
+  }
+  return ids;
 }
 
 function stopCallbackEscalation(firm, { phone = null, lane = null, key = null, reason = "" } = {}) {
@@ -4234,6 +4260,20 @@ async function runCallbackEscalationStep(firm, key) {
 
   const picker = escalationPicker(job.lane);
   let usedIds = new Set(job.usedIds || []);
+  // "Already on a call" / busy replies exclude that person without stopping the ladder.
+  try {
+    const busyIds = await threadBusyReplierIds(firm, job.channelId, job.parentTs);
+    for (const id of busyIds) {
+      if (usedIds.has(id)) continue;
+      usedIds.add(id);
+      const who = (firm.phoneStaff || []).find((p) => p.slackUserId === id);
+      console.log(
+        `[${firm.id}][callback-esc] Skipping ${who?.name || id} — replied busy / on a call`,
+      );
+    }
+  } catch (err) {
+    console.warn(`[${firm.id}][callback-esc] busy replier scan failed:`, err.message);
+  }
   let pick = picker(firm, job.snapshot, {
     usedIds,
     step: job.step,
