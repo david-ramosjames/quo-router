@@ -3247,15 +3247,20 @@ async function fetchCallFromQuo(firm, callId) {
 
 /**
  * Live calls for one Quo user (including conference joins where they aren't
- * answeredBy). Uses the 2026-03-30 list-calls actorId + status filters.
+ * answeredBy). Quo's 2026-03-30 list-calls lives at api.quo.com/calls — the
+ * legacy openphone.com/v1/calls endpoint requires phoneNumberId+participants
+ * and rejects actorId-only queries (400), which made every pre-tag refresh
+ * see on_call=0 and tag people who were already busy.
  */
 async function fetchActiveCallsForActor(firm, actorId) {
   if (!firm.quoApiKey || !actorId) return [];
   try {
-    const url = new URL("https://api.openphone.com/v1/calls");
+    const url = new URL("https://api.quo.com/calls");
     url.searchParams.set("actorId", String(actorId));
     // Live legs only — conference joiners show up under their own actorId.
-    url.searchParams.set("status[in]", "in-progress,ringing,answered");
+    for (const st of ["in-progress", "ringing", "answered"]) {
+      url.searchParams.append("status[in]", st);
+    }
     url.searchParams.set("maxResults", "10");
     let res = await fetchWithRetry(url.toString(), {
       headers: {
@@ -3264,8 +3269,7 @@ async function fetchActiveCallsForActor(firm, actorId) {
       },
     }, { label: `${firm.id}][active-calls`, attempts: 2 });
     if (!res.ok && (res.status === 400 || res.status === 404 || res.status === 422)) {
-      // Older gateways want a single status= or omit the versioned filter shape.
-      const fallback = new URL("https://api.openphone.com/v1/calls");
+      const fallback = new URL("https://api.quo.com/calls");
       fallback.searchParams.set("actorId", String(actorId));
       fallback.searchParams.set("status", "in-progress");
       fallback.searchParams.set("maxResults", "10");
