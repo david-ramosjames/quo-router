@@ -8,6 +8,7 @@ import {
   nextAfterHoursAssignees,
   nextWeekendAssignees,
   nextOffHoursAssignees,
+  lateNightMorningOpenerKind,
   formatCallbackRequest,
   formatAfterHoursCallbackRequest,
   formatWeekendCallbackRequest,
@@ -264,5 +265,37 @@ const offHoursNight = nextOffHoursAssignees(
 );
 assert.equal(offHoursNight.kind, "after_hours");
 assert.equal(offHoursNight.people[0].slackUserId, "UJAC");
+assert.equal(offHoursNight.people.length, 1); // before 11pm — Jackie only
+
+const lateNightFirm = {
+  phoneStaff: [
+    { name: "Andrea", slackUserId: "UAND", role: "intake" },
+    { name: "Ximena Chavez", slackUserId: "UXIM", role: "weekend" },
+    { name: "Jackie", slackUserId: "UJAC", role: "after_hours", afterHours: true },
+  ],
+  callbackEscalation: cfg,
+};
+const jackieSnap = [{ name: "Jackie", slackUserId: "UJAC", state: "after_hours", afterHoursDuty: true }];
+
+assert.equal(lateNightMorningOpenerKind(new Date("2026-12-09T05:30:00Z")), "weekday"); // Tue 11:30pm CT
+assert.equal(lateNightMorningOpenerKind(new Date("2026-12-06T05:30:00Z")), "weekend"); // Sat 11:30pm CT
+assert.equal(lateNightMorningOpenerKind(new Date("2026-12-07T12:00:00Z")), "weekend"); // Mon 6am CT (Sun overnight)
+assert.equal(lateNightMorningOpenerKind(new Date("2026-12-08T11:00:00Z")), "weekday"); // Tue 5am CT
+assert.equal(lateNightMorningOpenerKind(new Date("2026-12-08T01:00:00Z")), null); // Mon 7pm CT
+
+const weeknightLate = nextAfterHoursAssignees(
+  lateNightFirm,
+  jackieSnap,
+  new Date("2026-12-09T05:30:00Z"), // Tue 11:30pm CT
+);
+assert.equal(weeknightLate.kind, "after_hours");
+assert.deepEqual(weeknightLate.people.map((p) => p.slackUserId), ["UJAC", "UAND"]);
+
+const weekendLate = nextAfterHoursAssignees(
+  lateNightFirm,
+  jackieSnap,
+  new Date("2026-12-06T05:30:00Z"), // Sat 11:30pm CT
+);
+assert.deepEqual(weekendLate.people.map((p) => p.slackUserId), ["UJAC", "UXIM"]);
 
 console.log("test-callback-escalation: ok");

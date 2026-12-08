@@ -82,7 +82,8 @@ Claudia Chang=U08PUFTF7HA=UScccccccc | Mon-Fri 08:00-17:00 rings after 10s la se
 Valeria Flores=U0FFFFFF=USffffffff | Mon-Fri 08:00-17:00 la secondary
 Roman=U0EEEEEE=USeeeeeeeee | Mon-Fri 08:00-17:00 rings after 10s intake lines=Leads,RGV,Intake
 Andrea Alvarado=U0AAAAAA=USyyyyyyyyy | Mon-Fri 08:00-17:00 rings after 10s intake lines=Leads,RGV,Intake
-Jackie=U026P9FUKHC=USxxxxxxxxx | after-hours
+Ximena Chavez=U0CQPG2PJP2 | Sat-Sun 08:30-18:30; Mon 08:30-15:30
+Jackie=U05FM5Y3TA7=USxxxxxxxxx | Mon-Fri 18:00-07:00; Sat-Sun 18:30-08:30 after-hours
 ```
 
 Format: `Name=SLACK_USER_ID=QUO_USER_ID | Mon-Fri 08:00-17:00` (one person per line — one Slack ID).
@@ -100,7 +101,7 @@ Available Missed rules:
 - >10s (or past their delay) on an inbox that rings to them → Available Missed if on-topic and free
 - **Transfers are excluded:** RJL Transfers inbox, Quo `forwarded` legs, and rings for a client that staff already answered in the last 3 minutes (warm/cold transfer / consult) do **not** count as Available Missed — so ignoring a transfer to an attorney does not inflate the score
 
-Hours are per person, in the timezone on the first line (default `America/Chicago`). Someone is not tagged outside their own hours. The person marked `after-hours` is tagged only when no scheduled shift covers the call.
+Hours are per person, in the timezone on the first line (default `America/Chicago`). Someone is not tagged outside their own hours. Jackie’s `after-hours` line uses overnight windows (Mon–Fri 6pm–7am, Sat–Sun 6:30pm–8:30am). After **11pm**, Slack follow tags also include the morning opener: **Andrea** on weeknights, **Ximena** on weekend nights.
 
 Or in `firms.json`:
 
@@ -150,10 +151,10 @@ The Daily Call Report will then include **Available but did not answer** totals 
 3. End the call → status should clear / restore.
 4. Miss a test call during a listed person's scheduled hours. The staff list is added only on **#lead-calls** and **#legalassistant-phone**, with names and check marks (no @ except Jackie after hours). During business hours the router also posts **@person Please call back now** in that thread and escalates every 50s. Mark people `la primary`, `la secondary`, or `intake` in Phone Staff, and set Managers (Jon / Jaymie) under Callback escalation. #missed-calls and #sona-calls stay as the plain call notice.
 5. Set the **#legalassistant-phone** (or #lead-calls) channel topic each day to the duty roster, e.g.  
-   `Inbound @Andrea Alvarado | Outbound @Roman | Attorney @Erin | LAs @Claudia @Liz Abad-Cruz @Stephany Guerra @Jissela Calix | Weekend @Name | After Hours @Jackie`  
+   `Inbound @Andrea Alvarado | Outbound @Roman | Attorney @Erin | LAs @Claudia @Liz Abad-Cruz @Jissela Calix | Weekend @Ximena Chavez | After Hours @Jackie`  
    Prefer `@Claudia Chang` (or `@Claudia`) and `@Valeria Flores` — not bare `@Valeria`.  
    Missed/Sona ask Inbound + Outbound + LAs (+ Weekend when on a Sat/Sun shift); web forms ask **Outbound → Inbound → LAs** (then managers) Mon–Fri 7–6.  
-   **Weekend** (Sat/Sun 8:30am–6:30pm) and **After Hours** (evenings every night) are used for off-hours webform tags and availability metrics — Jackie stays After Hours only; the weekend hire covers Sat/Sun daytime.
+   **Weekend** (Sat/Sun 8:30am–6:30pm + Ximena’s Mon 8:30am–3:30pm) and **After Hours** (Jackie overnight) are used for off-hours webform tags and availability metrics. After 11pm follow tags: Jackie+Andrea (weeknights) / Jackie+Ximena (weekends).
 6. **Web form / chat callbacks** — follow-up-text detects the form post and calls  
    `POST /api/firms/:firmId/callback-escalation/start` with `lane=webform`. Quo-router then tags one person every **2 minutes**, then Managers. On follow-up-text set `QUO_ROUTER_URL`, `QUO_ROUTER_FIRM_ID`, and `QUO_ROUTER_REPORT_TOKEN` (same token as the report API).
 7. Check router logs for `[phone-staff]` / `[callback-esc]` lines.

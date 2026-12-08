@@ -593,7 +593,10 @@ export function classifyPhoneStaffMember(person, {
     duty = true;
   } else if (onScheduledShift) {
     duty = true;
-  } else if (person.afterHours && !officeCovered) {
+    // Jackie (etc.): windows + after-hours → still after-hours duty for tags/metrics.
+    if (person.afterHours) afterHoursDuty = true;
+  } else if (person.afterHours && !person.windows?.length && !officeCovered) {
+    // Legacy after-hours with no windows: cover any gap when nobody is on shift.
     duty = true;
     afterHoursDuty = true;
   }

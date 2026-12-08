@@ -5,6 +5,7 @@
 
 import {
   DEFAULT_PHONE_STAFF_TZ,
+  WEEKEND_COVERAGE_START_MIN,
   zonedDayMinutes,
   countsTowardAvailableMissed,
   personRingsOnLine,
@@ -319,9 +320,64 @@ export function formatCallbackRequest(people) {
   return lines.join("\n");
 }
 
+/** 11:00pm — late-night follow tags also include the morning opener. */
+export const LATE_NIGHT_FOLLOW_TAG_START_MIN = 23 * 60;
+
+/**
+ * After 11pm (and through the overnight after-hours window): weeknights also
+ * tag Andrea; Sat/Sun nights also tag Ximena (next morning coverage).
+ *
+ * Returns "weekday" | "weekend" | null.
+ */
+export function lateNightMorningOpenerKind(now = new Date(), tz = DEFAULT_PHONE_STAFF_TZ) {
+  const { day, minutes } = zonedDayMinutes(now, tz);
+  if (minutes >= LATE_NIGHT_FOLLOW_TAG_START_MIN) {
+    return day === 0 || day === 6 ? "weekend" : "weekday";
+  }
+  // Early morning still inside Jackie overnight windows.
+  if (day === 1 && minutes < WEEKEND_COVERAGE_START_MIN) return "weekend"; // Mon before 8:30 (Sun night)
+  if (day === 0 && minutes < WEEKEND_COVERAGE_START_MIN) return "weekend"; // Sun before 8:30
+  if (day === 6 && minutes < 7 * 60) return "weekday"; // Sat before 7am (Fri night)
+  if (day >= 2 && day <= 5 && minutes < 7 * 60) return "weekday"; // Tue–Fri before 7am
+  return null;
+}
+
+function findLateNightMorningOpener(firm, kind) {
+  if (!kind) return null;
+  const staff = firm.phoneStaff || [];
+  const match = kind === "weekend"
+    ? (p) => /ximena/i.test(String(p.name || ""))
+    : (p) => /andrea/i.test(String(p.name || ""));
+  const person = staff.find(match);
+  if (!person?.slackUserId) return null;
+  return {
+    name: person.name || person.slackUserId,
+    slackUserId: person.slackUserId,
+    role: kind === "weekend" ? "weekend_opener" : "weekday_opener",
+    state: "after_hours",
+  };
+}
+
+function withLateNightMorningOpener(firm, pick, now = new Date()) {
+  if (pick?.kind !== "after_hours" || !pick.people?.length) return pick;
+  const tz = firm.callbackEscalation?.timezone || DEFAULT_PHONE_STAFF_TZ;
+  const kind = lateNightMorningOpenerKind(now, tz);
+  const opener = findLateNightMorningOpener(firm, kind);
+  if (!opener) return pick;
+  const used = new Set((pick.usedIds || []).map((id) => String(id).toUpperCase()));
+  if (used.has(String(opener.slackUserId).toUpperCase())) return pick;
+  const people = [...pick.people, opener];
+  return {
+    ...pick,
+    people,
+    usedIds: people.map((p) => p.slackUserId),
+  };
+}
+
 /**
  * Outside Mon–Fri 7am–6pm: weekend daytime (Sat/Sun 8:30–6:30) uses topic
  * Weekend coverage; evenings use After Hours (Jackie). One tag, no ladder.
+ * After 11pm, after-hours tags also include the morning opener (Andrea / Ximena).
  */
 export function nextOffHoursAssignees(firm, snapshot = [], now = new Date()) {
   const tz = firm.callbackEscalation?.timezone || DEFAULT_PHONE_STAFF_TZ;
@@ -329,7 +385,7 @@ export function nextOffHoursAssignees(firm, snapshot = [], now = new Date()) {
     const weekend = nextWeekendAssignees(firm, snapshot);
     if (weekend.people.length) return weekend;
   }
-  return nextAfterHoursAssignees(firm, snapshot);
+  return nextAfterHoursAssignees(firm, snapshot, now);
 }
 
 /** Sat/Sun daytime: people on shift / listed under topic Weekend. */
@@ -362,11 +418,13 @@ export function nextWeekendAssignees(firm, snapshot = []) {
 /**
  * After-hours coverage (Jackie / topic After Hours): evenings every night.
  * Prefer snapshot after-hours duty, then phoneStaff after-hours flag.
+ * After 11pm, also tag the morning opener (Andrea weeknights / Ximena weekends).
  */
-export function nextAfterHoursAssignees(firm, snapshot = []) {
+export function nextAfterHoursAssignees(firm, snapshot = [], now = new Date()) {
   const fromSnap = (snapshot || []).filter(
     (r) => r.state === "after_hours" || r.afterHoursDuty || r.dutySection === "after_hours",
   );
+  let pick;
   if (fromSnap.length) {
     const people = fromSnap.map((r) => ({
       name: r.name || r.slackUserId,
@@ -374,27 +432,29 @@ export function nextAfterHoursAssignees(firm, snapshot = []) {
       role: "after_hours",
       state: "after_hours",
     }));
-    return {
+    pick = {
+      kind: "after_hours",
+      people,
+      usedIds: people.map((p) => p.slackUserId),
+    };
+  } else {
+    const configured = (firm.phoneStaff || []).filter(
+      (p) => p.afterHours || p.role === "after_hours",
+    );
+    if (!configured.length) return { kind: "done", people: [], usedIds: [] };
+    const people = configured.map((p) => ({
+      name: p.name || p.slackUserId,
+      slackUserId: p.slackUserId,
+      role: "after_hours",
+      state: "after_hours",
+    }));
+    pick = {
       kind: "after_hours",
       people,
       usedIds: people.map((p) => p.slackUserId),
     };
   }
-  const configured = (firm.phoneStaff || []).filter(
-    (p) => p.afterHours || p.role === "after_hours",
-  );
-  if (!configured.length) return { kind: "done", people: [], usedIds: [] };
-  const people = configured.map((p) => ({
-    name: p.name || p.slackUserId,
-    slackUserId: p.slackUserId,
-    role: "after_hours",
-    state: "after_hours",
-  }));
-  return {
-    kind: "after_hours",
-    people,
-    usedIds: people.map((p) => p.slackUserId),
-  };
+  return withLateNightMorningOpener(firm, pick, now);
 }
 
 export function formatWeekendCallbackRequest(people) {

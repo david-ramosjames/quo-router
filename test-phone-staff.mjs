@@ -7,6 +7,7 @@ import {
   availableFromSnapshot,
   classifyPhoneStaffMember,
   isOfficeCovered,
+  isOnShift,
   hoursAreConfigured,
   parsePhoneDutyTopic,
   resolvePhoneDutyRoster,
@@ -141,6 +142,36 @@ assert.equal(classifyPhoneStaffMember(jackie, { ...nightOpts, presence: "away" }
 assert.equal(classifyPhoneStaffMember(jackie, { ...nightOpts, presence: "away" }).afterHoursDuty, true);
 assert.equal(classifyPhoneStaffMember(jackie, { ...nightOpts, presence: "active", statusText: "Out of office" }).tag, false);
 assert.equal(classifyPhoneStaffMember(andrea, { now: saturday, officeCovered: false, hoursConfigured: true, presence: "active" }).tag, false);
+
+const overnightRoster = parsePhoneStaffText(`timezone=America/Chicago
+Ximena Chavez=UXIM001 | Sat-Sun 08:30-18:30; Mon 08:30-15:30
+Jackie=UJAC001=USJAC | Mon-Fri 18:00-07:00; Sat-Sun 18:30-08:30 after-hours
+`);
+assert.equal(overnightRoster.length, 2);
+assert.equal(overnightRoster[0].windows.length, 2);
+assert.equal(overnightRoster[1].afterHours, true);
+assert.equal(overnightRoster[1].windows.length, 2);
+const friNight = new Date("2026-12-05T04:00:00Z"); // Fri 10pm CT
+const satDay = new Date("2026-12-05T16:00:00Z"); // Sat 10am CT
+const satNight = new Date("2026-12-06T04:00:00Z"); // Sat 10pm CT
+assert.equal(isOnShift(overnightRoster[1], friNight), true);
+assert.equal(isOnShift(overnightRoster[0], satDay), true);
+assert.equal(isOnShift(overnightRoster[1], satDay), false);
+assert.equal(isOnShift(overnightRoster[1], satNight), true);
+const jackieOvernight = classifyPhoneStaffMember(overnightRoster[1], {
+  now: friNight,
+  officeCovered: true,
+  hoursConfigured: true,
+  presence: "away",
+});
+assert.equal(jackieOvernight.afterHoursDuty, true);
+assert.equal(jackieOvernight.tag, true);
+assert.equal(classifyPhoneStaffMember(overnightRoster[1], {
+  now: satDay,
+  officeCovered: true,
+  hoursConfigured: true,
+  presence: "active",
+}).state, "off_shift");
 
 const nightBlock = formatAvailabilitySlackBlock([
   classifyPhoneStaffMember(andrea, { ...nightOpts, presence: "active" }),
