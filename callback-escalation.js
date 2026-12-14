@@ -10,6 +10,7 @@ import {
   countsTowardAvailableMissed,
   personRingsOnLine,
   isWeekendCoverageHours,
+  isOnShift,
 } from "./phone-staff.js";
 
 export const DEFAULT_ESCALATION_INTERVAL_SECONDS = 50;
@@ -382,14 +383,31 @@ function withLateNightMorningOpener(firm, pick, now = new Date()) {
 export function nextOffHoursAssignees(firm, snapshot = [], now = new Date()) {
   const tz = firm.callbackEscalation?.timezone || DEFAULT_PHONE_STAFF_TZ;
   if (isWeekendCoverageHours(now, tz)) {
-    const weekend = nextWeekendAssignees(firm, snapshot);
+    const weekend = nextWeekendAssignees(firm, snapshot, now);
     if (weekend.people.length) return weekend;
   }
   return nextAfterHoursAssignees(firm, snapshot, now);
 }
 
+function weekendPick(people) {
+  return {
+    kind: "weekend",
+    people,
+    usedIds: people.map((p) => p.slackUserId),
+  };
+}
+
+function asWeekendPerson(row) {
+  return {
+    name: row.name || row.slackUserId,
+    slackUserId: row.slackUserId,
+    role: "weekend",
+    state: row.state || "available",
+  };
+}
+
 /** Sat/Sun daytime: people on shift / listed under topic Weekend. */
-export function nextWeekendAssignees(firm, snapshot = []) {
+export function nextWeekendAssignees(firm, snapshot = [], now = new Date()) {
   const fromSnap = (snapshot || []).filter((r) => {
     if (r.afterHoursDuty || r.state === "after_hours" || r.state === "off_shift" || r.state === "off_topic") {
       return false;
@@ -399,18 +417,29 @@ export function nextWeekendAssignees(firm, snapshot = []) {
   });
   const weekendOnly = fromSnap.filter((r) => r.dutySection === "weekend");
   const pool = weekendOnly.length ? weekendOnly : fromSnap;
-  if (pool.length) {
-    const people = pool.map((r) => ({
-      name: r.name || r.slackUserId,
-      slackUserId: r.slackUserId,
+  if (pool.length) return weekendPick(pool.map(asWeekendPerson));
+
+  // Still inside Sat/Sun 8:30–6:30: the weekend person owns the lead even if
+  // they are on a call, in a huddle, or otherwise not "available" right now.
+  // Do not hand that window to after-hours (Jackie).
+  const weekendBusy = (snapshot || []).filter((r) => {
+    if (!r?.slackUserId) return false;
+    if (r.afterHoursDuty || r.state === "after_hours" || r.state === "off_shift") return false;
+    return r.dutySection === "weekend";
+  });
+  if (weekendBusy.length) return weekendPick(weekendBusy.map(asWeekendPerson));
+
+  const scheduled = (firm.phoneStaff || []).filter((p) => {
+    if (!p?.slackUserId || p.afterHours || p.role === "after_hours") return false;
+    return isOnShift(p, now);
+  });
+  if (scheduled.length) {
+    return weekendPick(scheduled.map((p) => ({
+      name: p.name || p.slackUserId,
+      slackUserId: p.slackUserId,
       role: "weekend",
-      state: r.state,
-    }));
-    return {
-      kind: "weekend",
-      people,
-      usedIds: people.map((p) => p.slackUserId),
-    };
+      state: "available",
+    })));
   }
   return { kind: "done", people: [], usedIds: [] };
 }

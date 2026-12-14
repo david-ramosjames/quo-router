@@ -257,6 +257,51 @@ const offHoursWeekend = nextOffHoursAssignees(
 assert.equal(offHoursWeekend.kind, "weekend");
 assert.equal(offHoursWeekend.people[0].slackUserId, "UPAT");
 
+const satAfternoon = new Date("2026-12-13T22:51:59Z"); // Sun 4:51pm CT
+const busyWeekendFirm = {
+  ...afterHoursFirm,
+  phoneStaff: [
+    ...afterHoursFirm.phoneStaff,
+    {
+      name: "Ximena Chavez",
+      slackUserId: "UXIM",
+      windows: [{ days: [0, 6], startMin: 8 * 60 + 30, endMin: 18 * 60 + 30 }],
+    },
+  ],
+  callbackEscalation: cfg,
+};
+const busyWeekend = nextOffHoursAssignees(
+  busyWeekendFirm,
+  [
+    { name: "Ximena Chavez", slackUserId: "UXIM", state: "on_call", dutySection: "weekend" },
+    { name: "Jackie", slackUserId: "UJAC", state: "after_hours", afterHoursDuty: true },
+  ],
+  satAfternoon,
+);
+assert.equal(busyWeekend.kind, "weekend");
+assert.equal(busyWeekend.people[0].slackUserId, "UXIM");
+
+const scheduledWeekend = nextOffHoursAssignees(
+  busyWeekendFirm,
+  [{ name: "Jackie", slackUserId: "UJAC", state: "after_hours", afterHoursDuty: true }],
+  satAfternoon,
+);
+assert.equal(scheduledWeekend.kind, "weekend");
+assert.equal(scheduledWeekend.people[0].slackUserId, "UXIM");
+
+for (const statusText of ["Lunch", "Break"]) {
+  const onBreak = nextOffHoursAssignees(
+    busyWeekendFirm,
+    [
+      { name: "Ximena Chavez", slackUserId: "UXIM", state: "status", statusText, dutySection: "weekend" },
+      { name: "Jackie", slackUserId: "UJAC", state: "after_hours", afterHoursDuty: true },
+    ],
+    satAfternoon,
+  );
+  assert.equal(onBreak.kind, "weekend", statusText);
+  assert.equal(onBreak.people[0].slackUserId, "UXIM", statusText);
+}
+
 const satEvening = new Date("2026-11-29T01:00:00Z"); // Sat 7pm CT
 const offHoursNight = nextOffHoursAssignees(
   { ...afterHoursFirm, callbackEscalation: cfg },

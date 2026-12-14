@@ -99,6 +99,15 @@ assert.equal(classifyPhoneStaffMember(andrea, { ...dayOpts, presence: "away" }).
 assert.equal(classifyPhoneStaffMember(andrea, { ...dayOpts, presence: "active", onCall: true }).tag, false);
 assert.equal(classifyPhoneStaffMember(andrea, { ...dayOpts, presence: "active", statusText: "Lunch" }).state, "status");
 assert.equal(classifyPhoneStaffMember(andrea, { ...dayOpts, presence: "active", statusText: "Lunch" }).tag, false);
+assert.equal(countsTowardAvailableMissed(classifyPhoneStaffMember(andrea, { ...dayOpts, presence: "active", statusText: "Lunch" })), false);
+assert.equal(countsTowardAvailableMissed(classifyPhoneStaffMember(andrea, { ...dayOpts, presence: "active", statusText: "Break" })), false);
+assert.equal(classifyPhoneStaffMember(andrea, { ...dayOpts, presence: "active", statusText: "Break" }).state, "status");
+assert.equal(
+  noticeGroups([
+    { name: "Ximena Chavez", slackUserId: "UXIM", state: "status", statusText: "Lunch", dutySection: "weekend", tag: false },
+  ], 20).accountable.some((r) => r.slackUserId === "UXIM"),
+  false,
+);
 const inPerson = classifyPhoneStaffMember(andrea, {
   ...dayOpts,
   presence: "active",
