@@ -1826,6 +1826,12 @@ async function recordClassifiedCall(firm, {
   handledBy = taggableOwner(handledBy);
   preferredLanguage = preferredLanguage === "en" || preferredLanguage === "es" ? preferredLanguage : null;
   if (!firm.caseDbUrl || !bucket) return;
+  // Outbound firm dials must not stamp "Suggested close: Not a lead" on an open
+  // prospect — STT on our own voicemail often invents another law office.
+  if (outbound && shouldIgnoreOutboundExclude(bucket)) {
+    console.log(`[${firm.id}][lead] Skipping outbound exclude write (${bucket})`);
+    return;
+  }
   const phoneE164 = leadPhoneE164(phone);
   if (!phoneE164 && !callId) return;
   const summaryText = String(summary || "").trim().slice(0, 2000) || null;
@@ -4894,6 +4900,28 @@ function isLeadIntakeLine(firm, phoneFrom, phoneTo) {
   return labels.some((label) => /\b(leads?|intake|rgv)\b/i.test(String(label)));
 }
 
+/** Outbound dial hit voicemail or never connected — not an inbound exclude. */
+function looksLikeOutboundVoicemail(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t.trim()) return false;
+  return /\b(forwarded to voice\s*mail|voice\s*mail(?: is full)?|at the tone|please record your message|please leave (?:a |your )?message|left (?:a |your )?(?:message|voicemail)|the person you'?re trying to reach is not available|not available\.?\s*at the tone|outbound voicemail)\b/.test(t);
+}
+
+/**
+ * Exclude buckets that must never come from an outbound firm dial.
+ * Insurance stays — staff calling a carrier is real case work.
+ */
+function shouldIgnoreOutboundExclude(bucket) {
+  return [
+    "spam",
+    "wrong_number",
+    "other_law_office",
+    "vendor",
+    "employment",
+    "existing_client",
+  ].includes(bucket);
+}
+
 async function classifyLead(firm, payload, phoneFrom, phoneTo, cached) {
   const phones = [phoneFrom, phoneTo].filter(Boolean);
   let activeClientMayBeNewMatter = false;
@@ -4951,6 +4979,13 @@ async function classifyLead(firm, payload, phoneFrom, phoneTo, cached) {
     return { isLead: false, isQualified: false, bucket: "insurance", label: BUCKET_LABEL.insurance };
   }
 
+  // Outbound voicemail / ring-no-answer: staff left a message or never connected.
+  // Do not ask the model — STT often invents another firm name from our own dial-out.
+  if (outbound && looksLikeOutboundVoicemail(text)) {
+    console.log(`[${firm.id}][lead] Outbound voicemail / no connect — not excluding`);
+    return { isLead: false, isQualified: false, bucket: null, label: "No (Outbound)" };
+  }
+
   if (!llmConfigured()) {
     console.warn(`[${firm.id}][lead] No LLM API key set — cannot classify`);
     return { isLead: false, isQualified: false, bucket: null, label: "No (Unclassified)" };
@@ -4968,7 +5003,7 @@ Classify each call into ONE of these categories:
 - "employment": someone asking about a job at the firm.
 - "existing_client": someone with an open matter at this firm calling about that matter.
 - "insurance": an insurance company, claims office, or adjuster on the call — inbound or the firm calling them — about a claim, a demand, subrogation, or filing/reporting a claim. Someone calling FROM State Farm, AAA, Progressive, GEICO, USAA, or any other carrier is insurance, even when they leave a message about an existing client. Staff calling a carrier is insurance, not a lead.
-- "other_law_office": another law firm, opposing counsel, co-counsel, or a mediator calling about a case.
+- "other_law_office": an INBOUND call from another law firm, opposing counsel, co-counsel, or a mediator. Never use this when the firm dialed out or left a voicemail.
 - "wrong_number": the caller reached the firm by mistake.
 
 Signals that this IS a lead — any one of these is enough:
@@ -4980,7 +5015,7 @@ Signals that this IS a lead — any one of these is enough:
 
 Use the exclude words for calls that are not someone seeking legal help:
 - "insurance": adjusters and insurance companies (Progressive, USAA, GEICO, State Farm, AAA) calling the firm, including to leave a message or ask about an existing client. Also the firm calling a carrier to open, report, or follow up on a claim. A person who merely has that insurer is not insurance.
-- "other_law_office": other law firms, opposing counsel, co-counsel, or a mediator
+- "other_law_office": other law firms, opposing counsel, co-counsel, or a mediator calling IN to this firm. Never when this firm placed the call or left a voicemail.
 - "vendor": medical providers calling about records, billing, or appointments; sales, marketing, recruiting, and press
 - "spam": inbound robocalls and automated systems calling the firm. Not an outbound call. Not a call that did not connect.
 - "wrong_number": the caller wanted someone else
@@ -4997,7 +5032,7 @@ CRITICAL RULES:
 - Language does not matter. Calls in Spanish or any other language are classified the same way as English.
 - TIE-BREAK: if the summary describes an accident or injury and there is no clear evidence of an existing relationship with this firm and the caller is not an adjuster/law firm/provider/vendor, answer "qualified_lead". A missed lead costs the firm far more than an extra one to review.
 - Dog bites, animal attacks with injuries, car and truck crashes, slip and falls, and work injuries are "qualified_lead". Do not call them "non_pi" because the summary uses words like attacked, owner, or neighbor.
-- If the firm dialed out, this is not spam, not a robocall, and not a wrong number. If they did not reach anyone, do not classify it as a lead either.
+- If the firm dialed out, this is not spam, not a robocall, not a wrong number, not another law office, not a vendor, and not employment. If they did not reach anyone or only left a voicemail, do not use any exclude word and do not call it a lead.
 - If the firm placed the call to an insurance company, or the summary is staff filing, opening, or following up on a client's claim with a carrier, this is "insurance". Never "non_pi" or "qualified_lead". The firm calling State Farm, Progressive, GEICO, USAA, or any carrier is case work on a client, not a new lead.
 - If an insurance representative, adjuster, or someone from a named carrier (State Farm, AAA, Progressive, and similar) called the firm, this is "insurance" even when Sona or voicemail took the call, and even when they mention an existing client or a claim number. Never "qualified_lead", "existing_client", or "non_pi".
 - Only answer "insurance" when an insurance company or adjuster is actually identified. A misspelling of this firm's name is this firm, not an insurer and not another law office. If you are not sure it is a carrier, do not use "insurance".
@@ -5013,7 +5048,7 @@ Respond with ONLY one of these words: "qualified_lead", "non_pi", "return_call",
     const contactName = outside ? getContactName(firm, outside) : null;
     const contextLines = [
       lineLabel ? `Firm line involved: "${lineLabel}"` : null,
-      outbound ? "This call was placed BY the firm (outbound). The firm is following up on a client or doing case work. Do not classify it as spam, a robocall, a wrong number, or a lead. Only answer \"insurance\" if an insurance company or adjuster is actually on the call." : null,
+      outbound ? "This call was placed BY the firm (outbound). The firm is following up on a client or doing case work. Do not classify it as spam, a robocall, a wrong number, another law office, a vendor, employment, or a lead. Speech-to-text on an outbound voicemail often invents another firm name — that is still this firm calling out. Only answer \"insurance\" if an insurance company or adjuster is actually on the call." : null,
       activeClientMayBeNewMatter
         ? "The outside number belongs to an ACTIVE client of this firm, but the summary may describe a NEW or ADDITIONAL accident. Answer \"qualified_lead\" or \"non_pi\" only if they are clearly seeking help for a new incident. Otherwise answer \"existing_client\"."
         : null,
@@ -5047,7 +5082,7 @@ Respond with ONLY one of these words: "qualified_lead", "non_pi", "return_call",
         console.log(`[${firm.id}][lead] Insurance follow-up is not outside-practice`);
         return { isLead: false, isQualified: false, bucket: "insurance", label: BUCKET_LABEL.insurance };
       }
-      if (outbound && (parsed.bucket === "spam" || parsed.bucket === "wrong_number")) {
+      if (outbound && shouldIgnoreOutboundExclude(parsed.bucket)) {
         console.log(`[${firm.id}][lead] Ignoring ${parsed.bucket} on an outbound call`);
         return { isLead: false, isQualified: false, bucket: null, label: "No (Outbound)" };
       }
