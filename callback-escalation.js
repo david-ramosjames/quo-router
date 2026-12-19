@@ -489,7 +489,7 @@ export function nextAfterHoursAssignees(firm, snapshot = [], now = new Date()) {
 export function formatWeekendCallbackRequest(people) {
   if (!people?.length) return "";
   const lines = people.map(
-    (p) => `:calendar: <@${p.slackUserId}> Weekend coverage — please call this lead back`,
+    (p) => `:rotating_light: <@${p.slackUserId}> Weekend coverage — please call this lead back`,
   );
   lines.push(CALLBACK_STOP_HINT);
   return lines.join("\n");

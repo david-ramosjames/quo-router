@@ -149,12 +149,12 @@ The Daily Call Report will then include **Available but did not answer** totals 
 1. Redeploy quo-router.
 2. Have a listed phone-staff member answer a test call → their Slack status should show **On a call** within a few seconds.
 3. End the call → status should clear / restore.
-4. Miss a test call during a listed person's scheduled hours. The staff list is added only on **#lead-calls** and **#legalassistant-phone**, with names and check marks (no @ except Jackie after hours). During business hours the router also posts **@person Please call back now** in that thread and escalates every 50s. Mark people `la primary`, `la secondary`, or `intake` in Phone Staff, and set Managers (Jon / Jaymie) under Callback escalation. #missed-calls and #sona-calls stay as the plain call notice.
+4. Miss a test call during a listed person's scheduled hours. The staff list is added only on **#lead-calls** and **#legalassistant-phone**, with names and check marks (no @ except Jackie after hours). During business hours the router also posts **@person Please call back now** in that thread and escalates every 50s. On Saturday/Sunday 8:30am–6:30pm it tags the Weekend person (Ximena) to call back; evenings tag After Hours. Mark people `la primary`, `la secondary`, or `intake` in Phone Staff, and set Managers (Jon / Jaymie) under Callback escalation. #missed-calls and #sona-calls stay as the plain call notice.
 5. Set the **#legalassistant-phone** (or #lead-calls) channel topic each day to the duty roster, e.g.  
    `Inbound @Andrea Alvarado | Outbound @Roman | Attorney @Erin | LAs @Claudia @Liz Abad-Cruz @Jissela Calix | Weekend @Ximena Chavez | After Hours @Jackie`  
    Prefer `@Claudia Chang` (or `@Claudia`) and `@Valeria Flores` — not bare `@Valeria`.  
    Missed/Sona ask Inbound + Outbound + LAs (+ Weekend when on a Sat/Sun shift); web forms ask **Outbound → Inbound → LAs** (then managers) Mon–Fri 7–6.  
-   **Weekend** (Sat/Sun 8:30am–6:30pm + Ximena’s Mon 8:30am–3:30pm) and **After Hours** (Jackie overnight) are used for off-hours webform tags and availability metrics. After 11pm follow tags: Jackie+Andrea (weeknights) / Jackie+Ximena (weekends).
+   **Weekend** (Sat/Sun 8:30am–6:30pm + Ximena’s Mon 8:30am–3:30pm) and **After Hours** (Jackie overnight) are used for off-hours missed-call and webform tags and availability metrics. After 11pm follow tags: Jackie+Andrea (weeknights) / Jackie+Ximena (weekends).
 6. **Web form / chat callbacks** — follow-up-text detects the form post and calls  
    `POST /api/firms/:firmId/callback-escalation/start` with `lane=webform`. Quo-router then tags one person every **2 minutes**, then Managers. On follow-up-text set `QUO_ROUTER_URL`, `QUO_ROUTER_FIRM_ID`, and `QUO_ROUTER_REPORT_TOKEN` (same token as the report API).
 7. Check router logs for `[phone-staff]` / `[callback-esc]` lines.

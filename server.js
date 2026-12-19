@@ -4451,22 +4451,19 @@ function startCallbackEscalation(firm, {
   if (!channelId || !parentTs) return false;
   if (!firm.slackBotToken) return false;
 
-  // Daytime ladder is Mon–Fri 7am–6pm. Outside that, webform/chat still need
-  // coverage tagged — Weekend (Sat/Sun 8:30–6:30) or After Hours (evenings).
+  // Daytime ladder is Mon–Fri 7am–6pm. Outside that, missed calls and webforms
+  // still need the on-duty person tagged — Weekend (Sat/Sun 8:30–6:30) or
+  // After Hours (evenings). One tag, no weekday ladder.
   if (!isBusinessHours(cfg)) {
-    if (lane !== "webform") {
-      console.log(`[${firm.id}][callback-esc] Skip ${lane} — outside business hours`);
-      return false;
-    }
     const pick = nextOffHoursAssignees(firm, snapshot);
     if ((pick.kind !== "after_hours" && pick.kind !== "weekend") || !pick.people?.length) {
-      console.log(`[${firm.id}][callback-esc] Skip webform — outside hours, no weekend/after-hours staff`);
+      console.log(`[${firm.id}][callback-esc] Skip ${lane} — outside hours, no weekend/after-hours staff`);
       return false;
     }
     const text = formatOffHoursCallbackRequest(pick);
     const label = pick.kind === "weekend" ? "Weekend" : "After-hours";
     console.log(
-      `[${firm.id}][callback-esc] ${label} webform tag for ${phone || "unknown"} `
+      `[${firm.id}][callback-esc] ${label} ${lane} tag for ${phone || "unknown"} `
       + `→ ${pick.people.map((p) => p.name || p.slackUserId).join(", ")}`,
     );
     slackPostMessage(firm, { channel: channelId, text, threadTs: parentTs }).catch((err) =>
