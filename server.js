@@ -2240,7 +2240,47 @@ Reasons are one short sentence each. Do not invent facts.`,
     }
 
     if (existing) {
-      if (existing.signed_case || existing.case_id || ["Lost", "Referred", "Promoted", "Signed"].includes(existing.lead_status)) {
+      if (["Lost", "Referred"].includes(existing.lead_status)) {
+        return existing.id;
+      }
+      // A contract can go out while the intake call is still being summarized.
+      // Keep the signed status, and fill only the intake facts that are still blank.
+      if (existing.signed_case || existing.case_id || ["Promoted", "Signed"].includes(existing.lead_status)) {
+        const detailLine = summaryText ? `Call: ${summaryText}` : null;
+        const caseKind = caseKindFromNarrative(sourceText);
+        await client.query(
+          `update public.leads set
+             summary = coalesce(summary, $2),
+             quo_link = coalesce(quo_link, $3),
+             slack_permalink = coalesce(slack_permalink, $4),
+             case_detail = case
+               when $5::text is null then case_detail
+               when case_detail is null or case_detail = '' then $5
+               when position($5 in case_detail) > 0 then case_detail
+               else right(case_detail || E'\n\n' || $5, 15000)
+             end,
+             consultation_date = coalesce(consultation_date, $6::date),
+             consultation = case
+               when consultation is not null and btrim(consultation) <> '' then consultation
+               when $6::date is null then consultation
+               else 'quo-router'
+             end,
+             screen_by = coalesce(nullif(btrim(screen_by), ''), $7),
+             intake_by = coalesce(nullif(btrim(intake_by), ''), $8),
+             preferred_language = coalesce(preferred_language, $9),
+             case_type = case
+               when case_type is null or btrim(case_type) = '' or lower(btrim(case_type)) in ('other', 'null', 'tbd')
+               then coalesce($10, case_type)
+               else case_type
+             end
+           where id = $1`,
+          [
+            existing.id, summaryText, quoLink || null, slackPermalink || null, detailLine,
+            newConsultDate, handledBy || null, thisConsult ? (handledBy || null) : null,
+            preferredLanguage, caseKind,
+          ],
+        );
+        console.log(`[${firm.id}][lead] Filled blank intake facts on signed lead ${existing.id}`);
         return existing.id;
       }
       await client.query(
@@ -4968,9 +5008,9 @@ async function classifyLead(firm, payload, phoneFrom, phoneTo, cached) {
     return { isLead: false, isQualified: false, bucket: null, label: outbound ? "No (No connect)" : "No (No Summary)" };
   }
 
-  // Staff calling a carrier (or an adjuster calling the firm) is insurance work,
-  // not someone seeking a lawyer. On Leads/Intake/RGV keep classifying — those
-  // lines are for intakes and false insurance labels are more costly there.
+  // A caller who is the carrier or the adjuster is insurance work, not a lead.
+  // An intake that only names the other driver's adjuster is not this check.
+  // On Leads/Intake/RGV still ask the model — those lines are for intakes.
   if (looksLikeInsuranceCompanyCall(text, outbound) && !isLeadIntakeLine(firm, phoneFrom, phoneTo)) {
     console.log(`[${firm.id}][lead] Insurance-company call — not a lead`);
     return { isLead: false, isQualified: false, bucket: "insurance", label: BUCKET_LABEL.insurance };
@@ -5032,6 +5072,7 @@ CRITICAL RULES:
 - If the firm dialed out, this is not spam, not a robocall, not a wrong number, not another law office, not a vendor, and not employment. If they did not reach anyone or only left a voicemail, do not use any exclude word and do not call it a lead.
 - If the firm placed the call to an insurance company, or the summary is staff filing, opening, or following up on a client's claim with a carrier, this is "insurance". Never "non_pi" or "qualified_lead". The firm calling State Farm, Progressive, GEICO, USAA, or any carrier is case work on a client, not a new lead.
 - If an insurance representative, adjuster, or someone from a named carrier (State Farm, AAA, Progressive, and similar) called the firm, this is "insurance" even when Sona or voicemail took the call, and even when they mention an existing client or a claim number. Never "qualified_lead", "existing_client", or "non_pi".
+- An intake that names the other driver's carrier, a claim number, or the adjuster's name is still a lead when the caller is the injured person or someone calling for them. "Adjuster: Roger Carter" in the notes is a fact collected during intake. Answer "insurance" only when the adjuster or the insurance company is the one on the call, or when this firm called the carrier.
 - Only answer "insurance" when an insurance company or adjuster is actually identified. A misspelling of this firm's name is this firm, not an insurer and not another law office. If you are not sure it is a carrier, do not use "insurance".
 
 Respond with ONLY one of these words: "qualified_lead", "non_pi", "return_call", "spam", "vendor", "employment", "existing_client", "insurance", "other_law_office", "wrong_number". No explanation.`;
@@ -5075,7 +5116,7 @@ Respond with ONLY one of these words: "qualified_lead", "non_pi", "return_call",
           : { isLead: false, isQualified: false, bucket: null, label: "No" };
       }
       if (looksLikeInsuranceCompanyCall(text, outbound)
-        || (parsed.bucket === "non_pi" && namesMajorInsurer(text) && !looksLikeNonPiLegalInquiry(text))) {
+        || (outbound && parsed.bucket === "non_pi" && namesMajorInsurer(text) && !looksLikeNonPiLegalInquiry(text))) {
         console.log(`[${firm.id}][lead] Insurance follow-up is not outside-practice`);
         return { isLead: false, isQualified: false, bucket: "insurance", label: BUCKET_LABEL.insurance };
       }
@@ -5146,11 +5187,21 @@ function looksLikeInboundInsuranceCaller(text) {
   return false;
 }
 
-// The other party is a carrier or adjuster — not a person asking for a lawyer.
-// "Caller has State Farm" on a new inbound intake must not match.
+// The adjuster is the person on the call. Intake notes that record
+// "Adjuster: Roger Carter" are a fact about the other driver's claim.
+function looksLikeAdjusterOnTheCall(text) {
+  const t = String(text || "");
+  return /\b(?:an?\s+|the\s+)?adjuster\s+(?:from|with|at|for)\b/i.test(t)
+    || /\b(?:an?\s+|the\s+)?adjuster\s+(?:called|calling|left|is calling)\b/i.test(t);
+}
+
 function looksLikeInsuranceCompanyCall(text, outbound = false) {
   const t = String(text || "");
   if (looksLikeInboundInsuranceCaller(t)) return true;
+  if (looksLikeAdjusterOnTheCall(t)) return true;
+  // An inbound intake can name the other driver's carrier and adjuster.
+  // That summary goes to the model. Do not decide it from those words.
+  if (!outbound) return false;
   if (!namesMajorInsurer(t)) return false;
   if (
     /\b(adjuster|subrogation|demand package|initiated a (?:new )?claim|report(?:ing|ed) a (?:new )?(?:auto )?claim|follow(?:ing)? up|new (?:auto )?claim (?:with|through|at)|claim with)\b/i.test(t)
@@ -5158,7 +5209,7 @@ function looksLikeInsuranceCompanyCall(text, outbound = false) {
     || /\b(?:called|calling|contact(?:ed|ing)|spoke with|reached)\s+(?:state farm|progressive|geico|usaa|allstate|farmers|nationwide|liberty mutual|aaa)\b/i.test(t)
   ) return true;
   // Firm dialed out and the summary is about a claim/carrier — client follow-up.
-  return outbound && /\b(claim|policy|carrier|insurance company|adjuster)\b/i.test(t);
+  return /\b(claim|policy|carrier|insurance company|adjuster)\b/i.test(t);
 }
 
 const FILTERING_BUCKETS = new Set([
