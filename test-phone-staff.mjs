@@ -339,6 +339,21 @@ assert.deepEqual(topic.afterHours, ["Jackie"]);
 assert.equal(isWeekendCoverageHours(new Date("2026-11-28T16:00:00Z")), true); // Sat 10am CT
 assert.equal(isWeekendCoverageHours(new Date("2026-11-28T01:00:00Z")), false); // Fri 7pm CT
 assert.equal(isWeekendCoverageHours(new Date("2026-11-29T01:00:00Z")), false); // Sat 7pm CT
+const mondayXimena = applyDutyTopicFilter(
+  [{ name: "Ximena Chavez", slackUserId: "UXIM", state: "available", tag: true }],
+  { hasRoster: true, answerIds: new Set(["UXIM"]), inbound: [], outbound: [], las: [], weekend: ["UXIM"], afterHours: [], attorney: [] },
+  { enforce: true, now: new Date("2026-12-21T19:09:00Z") }, // Mon 1:09pm CT
+);
+assert.equal(mondayXimena[0].dutySection, "monday");
+assert.equal(mondayXimena[0].state, "available");
+assert.doesNotMatch(formatAvailabilitySlackBlock(mondayXimena, { ringSeconds: 20 }), /weekend/);
+const tuesdayXimena = applyDutyTopicFilter(
+  [{ name: "Ximena Chavez", slackUserId: "UXIM", state: "available", tag: true }],
+  { hasRoster: true, answerIds: new Set(["UXIM"]), inbound: [], outbound: [], las: [], weekend: ["UXIM"], afterHours: [], attorney: [] },
+  { enforce: true, now: new Date("2026-12-22T19:09:00Z") }, // Tue 1:09pm CT
+);
+assert.equal(tuesdayXimena[0].state, "off_shift");
+assert.equal(noticeGroups(tuesdayXimena, 20).couldAnswer.length, 0);
 
 const claudiaAliasRoster = resolvePhoneDutyRoster(topic, {}, roleParsed.concat([
   { name: "Andrea Alvarado", slackUserId: "UAND111", ringLineLabels: ["Leads", "RGV", "Intake"] },

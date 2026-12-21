@@ -171,7 +171,18 @@ function staffByRole(firm, snapshot, role) {
  */
 export function nextLeadCallsAssignees(firm, snapshot, { usedIds = new Set(), step = 0, rotation = 0 } = {}) {
   const used = new Set(usedIds);
-  const las = staffByRole(firm, snapshot, "la");
+  const las = [
+    ...staffByRole(firm, snapshot, "la"),
+    // Monday coverage (Ximena) works a normal shift and has no LA/intake role.
+    ...freeFromSnapshot(snapshot)
+      .filter((r) => r.dutySection === "monday")
+      .map((r) => ({
+        name: r.name || r.slackUserId,
+        slackUserId: r.slackUserId,
+        role: "la",
+        state: r.state || "available",
+      })),
+  ];
   const intake = staffByRole(firm, snapshot, "intake");
 
   if (step <= 1) {
@@ -245,6 +256,7 @@ export function nextWebformAssignees(firm, snapshot, { usedIds = new Set(), step
   const las = asPeople(free.filter((r) => {
     if (r.dutySection === "las") return true;
     const configured = staffById.get(String(r.slackUserId || "").toUpperCase());
+    if (r.dutySection === "monday") return true;
     return configured?.role === "la" && r.dutySection !== "outbound" && r.dutySection !== "inbound";
   }));
 

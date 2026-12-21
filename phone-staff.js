@@ -1285,12 +1285,17 @@ function dutySectionForId(roster, slackUserId) {
   return null;
 }
 
-export function applyDutyTopicFilter(rows, roster, { enforce = true } = {}) {
+export function applyDutyTopicFilter(rows, roster, { enforce = true, now = new Date() } = {}) {
+  const { day } = zonedDayMinutes(now);
+  const weekendDay = day === 0 || day === 6;
+  const mondayCover = day === 1;
   const annotate = (row) => {
     if (row.afterHoursDuty || row.state === "after_hours") {
       return { ...row, dutySection: "after_hours" };
     }
-    const dutySection = dutySectionForId(roster, row.slackUserId);
+    let dutySection = dutySectionForId(roster, row.slackUserId);
+    // Weekend topic is Sat/Sun. Monday she works a normal shift, so no weekend label.
+    if (dutySection === "weekend" && !weekendDay) dutySection = mondayCover ? "monday" : null;
     if (dutySection && dutySection !== "attorney") {
       return { ...row, dutySection };
     }
@@ -1310,9 +1315,16 @@ export function applyDutyTopicFilter(rows, roster, { enforce = true } = {}) {
       return annotate(row);
     }
     const id = String(row.slackUserId || "").toUpperCase();
-    const dutySection = dutySectionForId(roster, id);
+    let dutySection = dutySectionForId(roster, id);
+    if (dutySection === "weekend" && !weekendDay) {
+      // Tue–Fri: weekend coverage is noise. Monday: she is on a normal shift.
+      if (!mondayCover) {
+        return { ...row, state: "off_shift", tag: false, dutySection: null, statusText: "weekend coverage only" };
+      }
+      dutySection = "monday";
+    }
     // After Hours is on today's topic even though it is not a daytime answer seat.
-    if (dutySection === "after_hours" || roster.answerIds.has(id)) {
+    if (dutySection === "after_hours" || dutySection === "monday" || roster.answerIds.has(id)) {
       return { ...row, dutySection: dutySection || row.dutySection || null };
     }
     return {
@@ -1399,7 +1411,7 @@ export async function snapshotPhoneStaffAvailability(firm, {
   } else {
     console.warn(`[${firm.id}][phone-staff] duty topic unavailable — not filtering by roster`);
   }
-  const filtered = applyDutyTopicFilter(rows, roster, { enforce });
+  const filtered = applyDutyTopicFilter(rows, roster, { enforce, now });
   const dutySlackUserIds = dutySlackUserIdsFromSnapshot(filtered, roster, { enforce });
   return { rows: filtered, dutyRoster: roster, dutySlackUserIds };
 }
