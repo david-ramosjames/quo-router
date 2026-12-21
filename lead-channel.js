@@ -70,11 +70,31 @@ function labeledLine(text, label) {
   return text.match(new RegExp(`(?:^|\\n)\\s*>?\\s*\\*?\\s*${label}\\s*:\\s*\\*?([^\\n]+)`, "i"))?.[1] ?? "";
 }
 
+function stackedLine(text, label) {
+  const match = String(text || "").match(new RegExp(`(?:^|\\n)\\s*${label}\\s*\\n+\\s*([^\\n]+)`, "i"));
+  return match?.[1]?.replace(/<[^|>]*\|([^>]+)>/g, "$1").trim() ?? "";
+}
+
+/** Phone typed on a form card, including a stacked "Phone" line with no colon. */
+export function submittedPhone(text) {
+  const clean = String(text || "")
+    .replace(/<https?:\/\/[^>|]+(?:\|[^>]+)?>/gi, " ")
+    .replace(/https?:\/\/\S+/gi, " ");
+  return (stackedLine(clean, "Phone") || labeledLine(clean, "Phone")).replace(/\s+/g, " ").trim();
+}
+
+export function isFormLeadCard(text) {
+  return /website lead to contact|meta form lead|new case is submitted/i.test(String(text || ""));
+}
+
 /** The caller's number. CallRail links and the destination line are not a phone. */
 export function firstPhone(text, toE164) {
   const clean = String(text || "")
     .replace(/<https?:\/\/[^>|]+(?:\|[^>]+)?>/gi, " ")
     .replace(/https?:\/\/\S+/gi, " ");
+  const submitted = submittedPhone(clean);
+  const fromField = submitted ? toE164(submitted) : null;
+  if (fromField) return fromField;
   const labeled = boundedPhone(`${labeledLine(clean, "Phone")}\n${labeledLine(clean, "From")}`, toE164);
   if (labeled) return labeled;
   const withoutDestination = clean.replace(/(?:^|\n)\s*>?\s*\*?\s*To\s*:[^\n]*/gi, "\n");
@@ -285,6 +305,10 @@ export async function absorbLeadChannel(firm, deps) {
         continue;
       }
       const phoneE164 = firstPhone(text, deps.leadPhoneE164);
+      const rawPhone = submittedPhone(text);
+      const rawDigits = rawPhone.replace(/\D/g, "");
+      // A form can arrive with a mistyped number. Keep the lead so the queue can correct it.
+      const keptPhone = phoneE164 || (isFormLeadCard(text) && rawDigits.length >= 7 ? rawPhone : "");
       const callNotice = /callrail\.com|\bnew call\b/i.test(text);
       const found = await client.query(
         `select id, kind, case_detail, sequence, signed_case, case_id, lead_status
@@ -328,7 +352,7 @@ export async function absorbLeadChannel(firm, deps) {
              kind = case when $3::boolean then kind else $5 end,
              email = coalesce(email, $6),
              phone = coalesce(phone, $7),
-             phone_e164 = coalesce(phone_e164, $7),
+             phone_e164 = coalesce(phone_e164, $14),
              slack_channel_id = coalesce(slack_channel_id, $8),
              slack_message_ts = coalesce(slack_message_ts, $9),
              lead_name = coalesce(nullif(nullif(btrim(lead_name), ''), 'null'), $10),
@@ -338,21 +362,21 @@ export async function absorbLeadChannel(firm, deps) {
            where id = $1`,
           [
             existing.id, caseDetail, Boolean(closed), sequence, kind,
-            firstEmail(text), phoneE164, channelId, message.ts,
-            clientName, facts.accident, facts.source, preferredLanguage,
+            firstEmail(text), keptPhone || null, channelId, message.ts,
+            clientName, facts.accident, facts.source, preferredLanguage, phoneE164,
           ],
         );
-        await saveFormIntake(client, existing.id, clientName, facts.accident, phoneE164, firstEmail(text));
+        await saveFormIntake(client, existing.id, clientName, facts.accident, keptPhone || phoneE164, firstEmail(text));
         await remember(client, channelId, message.ts, existing.id);
         console.log(`[${firm.id}][lead-channel] Updated lead ${existing.id} sequence=${sequence || "unchanged"}`);
         continue;
       }
 
-      if (!phoneE164) {
+      if (!keptPhone) {
         await remember(client, channelId, message.ts, null);
         continue;
       }
-      if (await phoneSignedRecently(client, phoneE164)) {
+      if (phoneE164 && await phoneSignedRecently(client, phoneE164)) {
         await remember(client, channelId, message.ts, null);
         console.log(`[${firm.id}][lead-channel] Skipped a new lead for ${phoneE164}; that phone signed within 30 days`);
         continue;
@@ -360,20 +384,21 @@ export async function absorbLeadChannel(firm, deps) {
       const inserted = await client.query(
         `insert into public.leads (
            lead_date, lead_name, phone, phone_e164, email, case_type, lead_source, source_channel, lead_status, kind, arrival,
-           case_detail, sequence, follow_up, slack_channel_id, slack_message_ts, preferred_language
+           case_detail, sequence, follow_up, slack_channel_id, slack_message_ts, preferred_language, needs_verification
          ) values (
-           current_date, $9, $1, $1, $2, $10, $11, $12, 'New', $3, $13,
-           $4, $5, $6, $7, $8, $14
+           current_date, $9, $1, $15, $2, $10, $11, $12, 'New', $3, $13,
+           $4, $5, $6, $7, $8, $14, $16
          )
          returning id`,
         [
-          phoneE164, firstEmail(text), kind, caseDetail, sequence,
-          sequence !== "stop", channelId, message.ts, clientName, facts.accident, facts.source,
+          keptPhone, firstEmail(text), kind, caseDetail, sequence,
+          sequence !== "stop" && Boolean(phoneE164), channelId, message.ts, clientName, facts.accident, facts.source,
           callNotice ? "Call" : "Web form", callNotice ? "human_call" : "form", preferredLanguage,
+          phoneE164, !phoneE164,
         ],
       );
       const id = inserted.rows[0]?.id || null;
-      if (id) await saveFormIntake(client, id, clientName, facts.accident, phoneE164, firstEmail(text));
+      if (id) await saveFormIntake(client, id, clientName, facts.accident, keptPhone, firstEmail(text));
       await remember(client, channelId, message.ts, id);
       if (id) console.log(`[${firm.id}][lead-channel] Opened lead ${id} sequence=${sequence}`);
     }
