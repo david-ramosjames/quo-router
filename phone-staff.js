@@ -533,6 +533,14 @@ export function isOfficeCovered(staff, now) {
   return (staff || []).some((p) => p.windows?.length && isOnShift(p, now));
 }
 
+/** True when this person is the one whose hours cover `now`. */
+export function isCoveringNow(person, staff, now = new Date()) {
+  if (!person) return false;
+  if (isOnShift(person, now)) return true;
+  if (person.afterHours && !person.windows?.length && !isOfficeCovered(staff, now)) return true;
+  return false;
+}
+
 /** Sat/Sun 8:30am–6:30pm in the given timezone — weekend topic coverage. */
 export function isWeekendCoverageHours(now = new Date(), tz = DEFAULT_PHONE_STAFF_TZ) {
   const { day, minutes } = zonedDayMinutes(now, tz);
@@ -901,7 +909,7 @@ export async function clearSlackOnCallStatus(firm, callId) {
   return any;
 }
 
-export async function markPhoneStaffOnCall(firm, { callId, answeredBy, userId = null, actorIds = null }) {
+export async function markPhoneStaffOnCall(firm, { callId, answeredBy, userId = null, actorIds = null, now = new Date() }) {
   if (!callId) return false;
   if (!firm.phoneStaff?.length) {
     console.log(`[${firm.id}][phone-staff] No phoneStaff configured — ignoring on-call mark`);
@@ -923,9 +931,13 @@ export async function markPhoneStaffOnCall(firm, { callId, answeredBy, userId = 
       missing.push(candidate);
       continue;
     }
-    // Shared Quo seats (e.g. Legal Assistant → Roman + Jackie): mark every
-    // mapped Slack user busy so we do not callback-tag someone on that login.
-    for (const person of people) {
+    // Shared Quo seats (Legal Assistant → Roman + Jackie): only the person
+    // whose hours cover now is on that call. Sunday night that is Jackie, not Roman.
+    const covering = hoursAreConfigured(firm.phoneStaff)
+      ? people.filter((person) => isCoveringNow(person, firm.phoneStaff, now))
+      : people;
+    const targets = covering.length ? covering : (hoursAreConfigured(firm.phoneStaff) ? [] : people);
+    for (const person of targets) {
       if (await setSlackOnCallStatus(firm, person.slackUserId, { callId })) any = true;
     }
   }
@@ -1299,7 +1311,8 @@ export function applyDutyTopicFilter(rows, roster, { enforce = true } = {}) {
     }
     const id = String(row.slackUserId || "").toUpperCase();
     const dutySection = dutySectionForId(roster, id);
-    if (roster.answerIds.has(id)) {
+    // After Hours is on today's topic even though it is not a daytime answer seat.
+    if (dutySection === "after_hours" || roster.answerIds.has(id)) {
       return { ...row, dutySection: dutySection || row.dutySection || null };
     }
     return {

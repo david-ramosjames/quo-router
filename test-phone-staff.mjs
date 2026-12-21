@@ -8,6 +8,7 @@ import {
   classifyPhoneStaffMember,
   isOfficeCovered,
   isOnShift,
+  isCoveringNow,
   hoursAreConfigured,
   parsePhoneDutyTopic,
   resolvePhoneDutyRoster,
@@ -401,6 +402,13 @@ assert.equal(filtered.find((r) => r.slackUserId === "UROM222").state, "available
 assert.equal(filtered.find((r) => r.slackUserId === "UROM222").dutySection, "outbound");
 assert.equal(filtered.find((r) => r.slackUserId === "ULIZ444").state, "available");
 assert.equal(filtered.find((r) => r.slackUserId === "ULIZ444").tag, true);
+const jackieOnCall = applyDutyTopicFilter(
+  [{ name: "Jackie", slackUserId: "UJAC999", state: "on_call", tag: false }],
+  { ...dutyRoster, afterHours: ["UJAC999"] },
+  { enforce: true },
+);
+assert.equal(jackieOnCall[0].state, "on_call");
+assert.equal(jackieOnCall[0].dutySection, "after_hours");
 
 const topicBlock = formatAvailabilitySlackBlock(filtered, { ringSeconds: 20 });
 assert.match(topicBlock, /:warning: Liz/);
@@ -548,7 +556,7 @@ assert.deepEqual(
   assert.equal(onCallSlackUserIds(firm).size, 0);
 }
 
-// Shared Quo seat: one US id mapped to Roman + Jackie → both marked on_call.
+// Shared Quo seat with no hours: both mapped people are marked busy.
 {
   const firm = {
     id: "test",
@@ -563,6 +571,37 @@ assert.deepEqual(
   assert.equal(onCall.has("UROM"), true);
   assert.equal(onCall.has("UJAC"), true);
   await clearSlackOnCallStatus(firm, "ACshared1");
+}
+
+// Shared seat with hours: Sunday night the Legal Assistant login is Jackie, not Roman.
+{
+  const firm = {
+    id: "test",
+    phoneStaff: [
+      {
+        name: "Roman",
+        slackUserId: "UROM",
+        quoUserId: "USLEGAL",
+        windows: [{ days: [1, 2, 3, 4, 5], startMin: 9 * 60, endMin: 18 * 60 }],
+      },
+      {
+        name: "Jackie",
+        slackUserId: "UJAC",
+        quoUserId: "USLEGAL",
+        afterHours: true,
+        windows: [{ days: [0, 6], startMin: 18 * 60 + 30, endMin: 8 * 60 + 30 }],
+      },
+    ],
+    onCallByCallId: new Map(),
+  };
+  const sundayNight = new Date("2026-12-21T02:07:00Z"); // Sun 8:07pm CT
+  assert.equal(isCoveringNow(firm.phoneStaff[0], firm.phoneStaff, sundayNight), false);
+  assert.equal(isCoveringNow(firm.phoneStaff[1], firm.phoneStaff, sundayNight), true);
+  await markPhoneStaffOnCall(firm, { callId: "ACsharedSun", answeredBy: "USLEGAL", now: sundayNight });
+  const onCall = onCallSlackUserIds(firm);
+  assert.equal(onCall.has("UROM"), false);
+  assert.equal(onCall.has("UJAC"), true);
+  await clearSlackOnCallStatus(firm, "ACsharedSun");
 }
 
 // Active-call sync: Quo says Stephany is on an in-progress call → mark her.
