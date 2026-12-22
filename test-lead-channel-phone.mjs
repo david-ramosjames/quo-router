@@ -1,4 +1,4 @@
-import { firstPhone, isFormLeadCard, submittedPhone } from "./lead-channel.js";
+import { clientFileLead, firstPhone, isFormLeadCard, submittedPhone } from "./lead-channel.js";
 
 function leadPhoneE164(phone) {
   const digits = String(phone || "").replace(/\D/g, "");
@@ -38,6 +38,8 @@ const checks = [
   ["form card", isFormLeadCard(website) === true],
   ["10-digit website", firstPhone(tenDigit, leadPhoneE164) === "+15125550100"],
   ["meta phone", firstPhone(meta, leadPhoneE164) === "+15125550100"],
+  ["promoted client file", clientFileLead({ lead_status: "Promoted", signed_case: true }) === true],
+  ["open intake lead", clientFileLead({ lead_status: "New", signed_case: false, case_id: null }) === false],
 ];
 
 let failed = 0;

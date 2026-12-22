@@ -4,6 +4,32 @@
 
 import { loadStaffDirectory, matchStaff } from "./staff-directory.js";
 
+/** Signed, promoted, or already a case file. A later client call stays off that intake lead. */
+export function clientFileLead(lead) {
+  if (!lead) return false;
+  if (lead.signed_case || lead.case_id) return true;
+  if (lead.caller_class === "existing_client") return true;
+  return ["Signed", "Promoted"].includes(lead.lead_status);
+}
+
+/** Any signed, promoted, or case-file lead on this phone, including clients older than 30 days. */
+export async function phoneIsClientFile(client, phoneE164) {
+  if (!phoneE164) return false;
+  const found = await client.query(
+    `select id from public.leads
+     where phone_e164 = $1
+       and (
+         signed_case = true
+         or case_id is not null
+         or lead_status in ('Signed', 'Promoted')
+         or caller_class = 'existing_client'
+       )
+     limit 1`,
+    [phoneE164],
+  );
+  return Boolean(found.rows[0]);
+}
+
 /** A phone that signed in the last 30 days is the same client, not a new lead. */
 export async function phoneSignedRecently(client, phoneE164) {
   if (!phoneE164) return false;
@@ -311,7 +337,7 @@ export async function absorbLeadChannel(firm, deps) {
       const keptPhone = phoneE164 || (isFormLeadCard(text) && rawDigits.length >= 7 ? rawPhone : "");
       const callNotice = /callrail\.com|\bnew call\b/i.test(text);
       const found = await client.query(
-        `select id, kind, case_detail, sequence, signed_case, case_id, lead_status
+        `select id, kind, case_detail, sequence, signed_case, case_id, lead_status, caller_class
          from public.leads
          where (slack_channel_id = $1 and slack_message_ts = $2)
             or ($3::text is not null and phone_e164 = $3
@@ -322,7 +348,29 @@ export async function absorbLeadChannel(firm, deps) {
          limit 1`,
         [channelId, message.ts, phoneE164],
       );
-      const existing = found.rows[0];
+      let existing = found.rows[0];
+      // A CallRail call notice for a signed or promoted client is not a new intake.
+      // Leave the original lead alone. A newer open lead still owns the notice.
+      if (callNotice && phoneE164 && existing && clientFileLead(existing)) {
+        const open = await client.query(
+          `select id, kind, case_detail, sequence, signed_case, case_id, lead_status, caller_class
+           from public.leads
+           where phone_e164 = $1
+             and coalesce(signed_case, false) = false
+             and case_id is null
+             and lead_status not in ('Lost', 'Referred', 'Promoted', 'Signed')
+             and coalesce(caller_class, '') <> 'existing_client'
+           order by created_at desc
+           limit 1`,
+          [phoneE164],
+        );
+        if (open.rows[0]) existing = open.rows[0];
+        else {
+          await remember(client, channelId, message.ts, null);
+          console.log(`[${firm.id}][lead-channel] Left the client lead alone for ${phoneE164}`);
+          continue;
+        }
+      }
       const closed = existing && (
         existing.signed_case
         || existing.case_id
@@ -374,6 +422,11 @@ export async function absorbLeadChannel(firm, deps) {
 
       if (!keptPhone) {
         await remember(client, channelId, message.ts, null);
+        continue;
+      }
+      if (callNotice && phoneE164 && await phoneIsClientFile(client, phoneE164)) {
+        await remember(client, channelId, message.ts, null);
+        console.log(`[${firm.id}][lead-channel] Skipped a new lead for ${phoneE164}; that phone is an existing client`);
         continue;
       }
       if (phoneE164 && await phoneSignedRecently(client, phoneE164)) {

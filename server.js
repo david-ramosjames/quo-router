@@ -1897,6 +1897,15 @@ async function recordClassifiedCall(firm, {
     const row = byCall.rows[0] || byPhone.rows[0];
     // Staff already made this a real lead (case type, qualified, desired, priority,
     // or a contract out). Auto buckets like insurance must not overwrite that.
+    // An existing-client call belongs to the case file, not the original intake lead.
+    if (
+      row &&
+      bucket === "existing_client" &&
+      (row.signed_case || row.case_id || ["Promoted", "Signed"].includes(row.lead_status))
+    ) {
+      console.log(`[${firm.id}][lead] Left client lead ${row.id} unchanged for an existing-client call`);
+      return;
+    }
     if (row && leadIsStaffEstablished(row) && NEVER_OPEN_LEAD_BUCKETS.has(bucket)) {
       const detail = summaryText ? `${BUCKET_LABEL[bucket] || bucket}: ${summaryText}` : null;
       if (detail) {
@@ -4931,6 +4940,57 @@ function looksLikeNewOrAdditionalAccident(text) {
   return /\b(?:another|new|second|additional|different)\s+(?:accident|crash|wreck|collision|incident|injury|case|matter)\b|\bjust (?:got |was )?(?:in|hit|rear-?ended|t\-?boned)\b|\b(?:was|got) (?:just )?(?:in|hit in) (?:a |an )?(?:accident|crash|wreck)\b|\bnew (?:injury|claim) (?:from|after)\b/i.test(t);
 }
 
+// Recently signed clients usually call about the case they just opened.
+// Only a summary that names a different incident is treated as a possible new lead.
+function looksLikeClearlyNewAccident(text) {
+  return /\b(?:another|new|second|additional|different|separate)\s+(?:accident|crash|wreck|collision|incident|injury|case|matter)\b|\b(?:accident|crash|wreck|collision|incident|injury)\s+(?:that is |that's )?(?:separate|different|unrelated)\b|\bseparate from (?:my |the |her |his )?(?:case|accident|claim|matter)\b|\b(?:otro|nueva?|segundo|segunda|adicional)\s+(?:accidente|choque)\b|\b(?:accidente|choque)\s+(?:nuevo|nueva|adicional)\b|\bme (?:volvieron a chocar|chocaron otra vez)\b/i.test(String(text || ""));
+}
+
+const RECENT_SIGN_DAYS = 10;
+
+// True only when we can see a signing date inside the window. Unknown dates
+// stay false so an older client is not suppressed on a guess.
+async function clientSignedWithinDays(firm, phone, days = RECENT_SIGN_DAYS) {
+  const phoneE164 = leadPhoneE164(phone);
+  if (!firm.caseDbUrl || !phoneE164) return false;
+  let client;
+  try {
+    client = await connectCaseDb(firm);
+    const signed = await client.query(
+      `select signed_at, date_signed
+         from public.leads
+        where phone_e164 = $1
+          and (signed_case = true or lead_status in ('Signed', 'Promoted'))
+        order by coalesce(signed_at, date_signed) desc nulls last
+        limit 1`,
+      [phoneE164],
+    );
+    const row = signed.rows[0];
+    const signedAt = row?.signed_at || row?.date_signed;
+    if (signedAt) {
+      const ageMs = Date.now() - new Date(signedAt).getTime();
+      return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < days * 86400000;
+    }
+    const tail = phoneE164.replace(/\D/g, "").slice(-10);
+    const opened = await client.query(
+      `select created_at from public.cases
+        where right(regexp_replace(coalesce(client_phone, ''), '\\D', '', 'g'), 10) = $1
+        order by created_at desc
+        limit 1`,
+      [tail],
+    );
+    const created = Number(opened.rows[0]?.created_at);
+    if (!Number.isFinite(created)) return false;
+    const ageMs = Date.now() - created;
+    return ageMs >= 0 && ageMs < days * 86400000;
+  } catch (err) {
+    console.warn(`[${firm.id}][lead] Could not check signing date for ${phoneE164}:`, err.message);
+    return false;
+  } finally {
+    if (client) { try { await client.end(); } catch { /* ignore */ } }
+  }
+}
+
 /** Leads / Intake / RGV — lines where new intakes usually arrive. */
 function isLeadIntakeLine(firm, phoneFrom, phoneTo) {
   const labels = [firm.phoneLines?.[phoneFrom], firm.phoneLines?.[phoneTo]].filter(Boolean);
@@ -4964,10 +5024,18 @@ async function classifyLead(firm, payload, phoneFrom, phoneTo, cached) {
   let activeClientMayBeNewMatter = false;
   for (const phone of phones) {
     if (firm.phoneLines[phone]) continue;
-    // Active clients aren't leads unless the summary looks like a new/additional
-    // accident. Closed clients fall through — same as #lead-calls.
+    // Prefer posting over missing a lead. An older client, or a client whose
+    // signing date we cannot see, still goes to the model when the summary
+    // looks like an accident. Only a client who signed in the last 10 days is
+    // treated as discussing the case they just opened, unless the summary
+    // clearly names a different accident.
     if (isActiveClient(firm, phone)) {
       const preview = extractText(payload);
+      const recentlySigned = await clientSignedWithinDays(firm, phone);
+      if (recentlySigned && !(preview && looksLikeClearlyNewAccident(preview))) {
+        console.log(`[${firm.id}][lead] Skipping — signed within ${RECENT_SIGN_DAYS} days: ${getContactName(firm, phone)}`);
+        return { isLead: false, isQualified: false, bucket: "existing_client", label: "Excluded · Existing client" };
+      }
       if (preview && looksLikeNewOrAdditionalAccident(preview)) {
         activeClientMayBeNewMatter = true;
         console.log(`[${firm.id}][lead] Active client may be a new accident: ${getContactName(firm, phone)}`);
@@ -5088,7 +5156,7 @@ Respond with ONLY one of these words: "qualified_lead", "non_pi", "return_call",
       lineLabel ? `Firm line involved: "${lineLabel}"` : null,
       outbound ? "This call was placed BY the firm (outbound). The firm is following up on a client or doing case work. Do not classify it as spam, a robocall, a wrong number, another law office, a vendor, employment, or a lead. Speech-to-text on an outbound voicemail often invents another firm name — that is still this firm calling out. Only answer \"insurance\" if an insurance company or adjuster is actually on the call." : null,
       activeClientMayBeNewMatter
-        ? "The outside number belongs to an ACTIVE client of this firm, but the summary may describe a NEW or ADDITIONAL accident. Answer \"qualified_lead\" or \"non_pi\" only if they are clearly seeking help for a new incident. Otherwise answer \"existing_client\"."
+        ? "The outside number belongs to an ACTIVE client of this firm, but the summary may describe a NEW or ADDITIONAL accident. Answer \"qualified_lead\" or \"non_pi\" if it might be a new incident. Answer \"existing_client\" only when the call is clearly about the matter already open."
         : null,
       `This firm is named "${firm.name}". Speech-to-text often misspells that. A nearby misspelling is still this firm — not another law office and not an insurance company.`,
       contactName
