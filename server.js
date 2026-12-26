@@ -6,6 +6,7 @@ import dns from "node:dns";
 import { fileURLToPath } from "url";
 import { absorbLeadChannel, nextSequence, phoneSignedRecently } from "./lead-channel.js";
 import { loadStaffDirectory, matchStaff, staffPromptLine } from "./staff-directory.js";
+import { isLegalAssistantSeat, legalAssistantFromTranscript, legalAssistantPeople } from "./shared-seat.js";
 import {
   normalizePhoneStaff,
   parsePhoneStaffText,
@@ -21,6 +22,9 @@ import {
   snapshotPhoneStaffAvailability,
   resolveLiveOnCallIds,
   shouldSkipAvailableMissed,
+  findAllPhoneStaffByQuoUser,
+  hoursAreConfigured,
+  isCoveringNow,
 } from "./phone-staff.js";
 import {
   normalizeCallbackEscalation,
@@ -1691,13 +1695,33 @@ function taggableOwner(name) {
   return text;
 }
 
+/** The Legal Assistant login is Jackie or Roman. Prefer the intro, then the person whose hours cover the call. */
+function legalAssistantOnDuty(firm, handlerId, staff, at) {
+  const mapped = findAllPhoneStaffByQuoUser(firm, handlerId);
+  if (!mapped.length || !hoursAreConfigured(firm.phoneStaff)) return null;
+  const when = at ? new Date(at) : new Date();
+  if (Number.isNaN(when.getTime())) return null;
+  const covering = mapped.filter((person) => isCoveringNow(person, firm.phoneStaff, when));
+  if (covering.length !== 1) return null;
+  const first = String(covering[0].name || "").trim().split(/\s+/)[0].toLowerCase();
+  const person = legalAssistantPeople(staff).find((row) => String(row.name || "").trim().split(/\s+/)[0].toLowerCase() === first);
+  return person?.name || matchStaff(covering[0].name, staff)?.name || null;
+}
+
 /** Prefer the Quo seat; when it is a shared label, use a staff intro from the transcript. */
-async function resolveStaffHandlerName(firm, { handlerId = null, handlerName = null, transcript = null } = {}) {
-  const fromQuo = taggableOwner(resolveCallHandlerName(firm, { handlerId, handlerName }));
+async function resolveStaffHandlerName(firm, { handlerId = null, handlerName = null, transcript = null, at = null } = {}) {
+  const seatName = resolveCallHandlerName(firm, { handlerId, handlerName });
+  const fromQuo = taggableOwner(seatName);
   if (fromQuo) return fromQuo;
-  if (!transcript) return null;
   const staff = await loadStaffDirectory(firm).catch(() => []);
   if (!staff.length) return null;
+  if (isLegalAssistantSeat(seatName)) {
+    const heardSeat = legalAssistantFromTranscript(transcript, staff);
+    if (heardSeat) return heardSeat;
+    const onDuty = legalAssistantOnDuty(firm, handlerId, staff, at);
+    if (onDuty) return onDuty;
+  }
+  if (!transcript) return null;
   const heard = matchHandlerFromTranscript(transcript, staff.map((person) => person.name));
   if (!heard) return null;
   return matchStaff(heard, staff)?.name || taggableOwner(heard);
@@ -5752,7 +5776,7 @@ function normalizeCallJobs(value, track) {
 }
 
 // RJL intake rubric: screen (injury?) on every lead call; full intake only when injury-related.
-async function gradeIntakeCall(firm, { callId, transcript, handlerId, handlerName, direction, quoLink, phone, leadId, firmPhone }) {
+async function gradeIntakeCall(firm, { callId, transcript, handlerId, handlerName, direction, quoLink, phone, leadId, firmPhone, at = null }) {
   if (!callId || !llmConfigured() || !firm.caseDbUrl) return;
   const text = String(transcript || "").trim();
   if (text.length < 350) return;
@@ -5832,6 +5856,7 @@ reason is one or two sentences on why the scores landed where they did. Do not i
     handlerId,
     handlerName: handler !== "Unknown" ? handler : handlerName,
     transcript: text,
+    at,
   });
   const quoHandler = staffHandler || (handler !== "Unknown" && taggableOwner(handler) ? handler : null);
   const screenHandler = jobs === "screen" || jobs === "both" ? quoHandler : null;
@@ -6184,6 +6209,7 @@ async function handleCallSummary(firm, req, res) {
           handlerId: handlerIdForCall,
           handlerName: getQuoUserName(firm, cached?.answeredBy) || getQuoUserName(firm, cached?.userId),
           transcript,
+          at: cached?.answeredAt || cached?.createdAt || obj.answeredAt || obj.createdAt || null,
         });
     let recordedLeadId = null;
     if (isLead && isInbound) {
@@ -6219,6 +6245,20 @@ async function handleCallSummary(firm, req, res) {
       }).catch((err) => console.error(`[${firm.id}][lead] Error:`, err.message));
     }
     const matter = await findClientMatter(firm, externalPhone);
+    // Short calls skip grading, and an outbound return never opens the lead.
+    // Still write the screener when the call identified Jackie, Roman, or another person.
+    const screenLeadId = recordedLeadId || matter?.leadId || null;
+    if (handledBy && screenLeadId && firm.caseDbUrl) {
+      let screenClient;
+      try {
+        screenClient = await connectCaseDb(firm);
+        await stampLeadHandlers(screenClient, screenLeadId, { screenBy: handledBy });
+      } catch (err) {
+        console.error(`[${firm.id}][lead] Could not save the screener:`, err.message);
+      } finally {
+        if (screenClient) { try { await screenClient.end(); } catch { /* ignore */ } }
+      }
+    }
     // Insurance, vendors, medical offices, and existing-client calls are not intake leads.
     if (!sona && isLead) {
       const firmPhone = firm.phoneLines[from] ? from : (firm.phoneLines[to] ? to : null);
@@ -6232,6 +6272,7 @@ async function handleCallSummary(firm, req, res) {
         phone: externalPhone,
         leadId: recordedLeadId || matter?.leadId || null,
         firmPhone,
+        at: cached?.answeredAt || cached?.createdAt || obj.answeredAt || obj.createdAt || null,
       }).catch((err) => console.error(`[${firm.id}][call-grade] Error:`, err.message));
     }
     const laterCall = matter?.promoted || (matter?.intakeCallId && matter.intakeCallId !== callId);
