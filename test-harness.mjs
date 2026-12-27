@@ -21,12 +21,13 @@ export function llmPrelude() {
     `const OPENAI_API_KEY = process.env.OPENAI_API_KEY;`,
     `const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;`,
     `const LLM_PROVIDER = OPENAI_API_KEY ? "openai" : ANTHROPIC_API_KEY ? "anthropic" : null;`,
-    `const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";`,
+    grab("OPENAI_MODEL"),
+    grab("OPENAI_REASONING_EFFORT"),
+    grab("OPENAI_REASONING_HEADROOM"),
     `const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001";`,
     // Retry/backoff isn't under test; go straight to fetch.
     `const fetchWithRetry = (url, opts) => fetch(url, opts);`,
     grab("llmConfigured"),
-    SRC.match(/^let openaiTokenParam = .+$/m)[0],
     grab("callOpenAI"),
     grab("callAnthropic"),
     grab("llmText"),
@@ -42,6 +43,6 @@ export function requireKey() {
 
 export function activeProvider() {
   return process.env.OPENAI_API_KEY
-    ? `OpenAI (${process.env.OPENAI_MODEL || "gpt-4o-mini"})`
+    ? `OpenAI (${process.env.OPENAI_MODEL || "gpt-6-luna"})`
     : `Anthropic (${process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001"})`;
 }

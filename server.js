@@ -63,7 +63,8 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 // OpenAI wins when both are set, so switching providers is one env var. Model
 // names are overridable — the defaults are the cheap ones these calls need.
 const LLM_PROVIDER = OPENAI_API_KEY ? "openai" : ANTHROPIC_API_KEY ? "anthropic" : null;
-const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
+const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-6-luna";
+const OPENAI_REASONING_EFFORT = process.env.OPENAI_REASONING_EFFORT || "low";
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001";
 const DEFAULT_FIRM_ID = process.env.DEFAULT_FIRM_ID || "ramosjames";
 
@@ -827,36 +828,38 @@ function llmConfigured() {
   return !!LLM_PROVIDER;
 }
 
-// OpenAI renamed max_tokens to max_completion_tokens, and models disagree about
-// which they accept: older ones reject the new name, reasoning models reject
-// the old one. Try the new name first and remember what the account's model
-// actually took, so at most one request pays for the discovery.
-let openaiTokenParam = "max_completion_tokens";
+// Reasoning tokens count against max_output_tokens, so callers' reply budgets
+// get this much headroom on top. Only tokens actually used are billed.
+const OPENAI_REASONING_HEADROOM = 2000;
 
 async function callOpenAI(body, label) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const { maxTokens, ...rest } = body;
-    const res = await fetchWithRetry("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${OPENAI_API_KEY}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ ...rest, model: OPENAI_MODEL, [openaiTokenParam]: maxTokens }),
-    }, { label });
-    if (res.ok) return res.json();
-    const errText = await res.text();
-    // Swap the token parameter once and retry; anything else is a real error.
-    const wrongParam = res.status === 400 && errText.includes(openaiTokenParam) && attempt === 0;
-    if (wrongParam) {
-      openaiTokenParam = openaiTokenParam === "max_completion_tokens" ? "max_tokens" : "max_completion_tokens";
-      console.warn(`[${label}] OpenAI rejected the token limit parameter — retrying with ${openaiTokenParam}`);
-      continue;
-    }
-    console.error(`[${label}] OpenAI API error ${res.status}: ${errText.slice(0, 400)}`);
+  const { maxTokens, ...rest } = body;
+  const headroom = OPENAI_REASONING_EFFORT === "none" ? 0 : OPENAI_REASONING_HEADROOM;
+  const res = await fetchWithRetry("https://api.openai.com/v1/responses", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${OPENAI_API_KEY}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      ...rest,
+      model: OPENAI_MODEL,
+      reasoning: { effort: OPENAI_REASONING_EFFORT },
+      max_output_tokens: maxTokens + headroom,
+      store: false,
+    }),
+  }, { label });
+  if (!res.ok) {
+    console.error(`[${label}] OpenAI API error ${res.status}: ${(await res.text()).slice(0, 400)}`);
     return null;
   }
-  return null;
+  const json = await res.json();
+  if (json.status && json.status !== "completed") {
+    const why = json.incomplete_details?.reason || json.error?.message || json.status;
+    console.error(`[${label}] OpenAI response did not finish: ${why}`);
+    return null;
+  }
+  return json;
 }
 
 async function callAnthropic(body, label) {
@@ -888,11 +891,14 @@ async function llmText({ system, user, maxTokens, label }) {
   if (!llmConfigured()) return null;
   try {
     if (LLM_PROVIDER === "openai") {
-      const json = await callOpenAI({
-        maxTokens,
-        messages: [{ role: "system", content: system }, { role: "user", content: user }],
-      }, label);
-      return json?.choices?.[0]?.message?.content?.trim() || null;
+      const json = await callOpenAI({ maxTokens, instructions: system, input: user }, label);
+      const text = (json?.output || [])
+        .filter((item) => item.type === "message")
+        .flatMap((item) => item.content || [])
+        .filter((part) => part.type === "output_text")
+        .map((part) => part.text)
+        .join("");
+      return text.trim() || null;
     }
     const json = await callAnthropic({
       maxTokens, system, messages: [{ role: "user", content: user }],
@@ -912,11 +918,13 @@ async function llmExtract({ system, user, maxTokens, name, description, schema, 
     if (LLM_PROVIDER === "openai") {
       const json = await callOpenAI({
         maxTokens,
-        messages: [{ role: "system", content: system }, { role: "user", content: user }],
-        tools: [{ type: "function", function: { name, description, parameters: schema } }],
-        tool_choice: { type: "function", function: { name } },
+        instructions: system,
+        input: user,
+        // The Responses API turns strict on by default, which these schemas do not satisfy.
+        tools: [{ type: "function", name, description, parameters: schema, strict: false }],
+        tool_choice: { type: "function", name },
       }, label);
-      const args = json?.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments;
+      const args = (json?.output || []).find((item) => item.type === "function_call")?.arguments;
       if (!args) return null;
       try {
         return JSON.parse(args);

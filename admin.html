@@ -387,7 +387,7 @@ FIRM_SMITHLAW_SLACK_LEGAL_ASSISTANT_WEBHOOK_URL
 FIRM_SMITHLAW_SLACK_LEAD_CALLS_CHANNEL_ID
 FIRM_SMITHLAW_SLACK_LEGAL_ASSISTANT_CHANNEL_ID</pre>
       <p>Phone-staff Slack status + missed/Sona availability tagging: see <code>PHONE_STAFF_SETUP.md</code>.</p>
-      <p>The LLM key is shared across all firms and stays an env var — there's no per-firm version. Set <code>OPENAI_API_KEY</code> to use OpenAI, or <code>ANTHROPIC_API_KEY</code> to use Claude; if both are set, OpenAI wins. Override the model with <code>OPENAI_MODEL</code> (default <code>gpt-4o-mini</code>) or <code>ANTHROPIC_MODEL</code>. It powers lead classification, call-back detection, intake extraction, and the translation fallback — all of which quietly switch off if no key is set. The boot log line starting <code>[llm]</code> says which provider is live.</p>
+      <p>The LLM key is shared across all firms and stays an env var — there's no per-firm version. Set <code>OPENAI_API_KEY</code> to use OpenAI, or <code>ANTHROPIC_API_KEY</code> to use Claude; if both are set, OpenAI wins. Override the model with <code>OPENAI_MODEL</code> (default <code>gpt-6-luna</code>) or <code>ANTHROPIC_MODEL</code>. It powers lead classification, call-back detection, intake extraction, and the translation fallback — all of which quietly switch off if no key is set. The boot log line starting <code>[llm]</code> says which provider is live.</p>
     </details>
 
     <details>
