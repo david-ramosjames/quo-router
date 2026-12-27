@@ -17,7 +17,7 @@ const harness = [
   sliceFrom("function looksLikePersonalInjury", "const MAJOR_INSURER"),
   sliceFrom("const MAJOR_INSURER", "const FILTERING_BUCKETS"),
   sliceFrom("const FILTERING_BUCKETS", "function classificationFromReply"),
-  `export { looksLikeInsuranceCompanyCall, looksLikeInboundInsuranceCaller, mentionsOwnFirm, holdUnverifiedCall };`,
+  `export { looksLikeInsuranceCompanyCall, looksLikeInboundInsuranceCaller, mentionsOwnFirm, mentionsMedicalProvider, holdUnverifiedCall };`,
 ].join("\n\n");
 
 const mod = await import("data:text/javascript," + encodeURIComponent(harness));
@@ -44,6 +44,8 @@ const CASES = [
   { name: "outbound staff filing a State Farm claim", fn: "looksLikeInsuranceCompanyCall", args: [OUTBOUND_STATE_FARM, true], want: true },
   { name: "misheard Ramos James is not a carrier", fn: "looksLikeInsuranceCompanyCall", args: [OTHER_LAW_FIRM, true], want: false },
   { name: "Ronald James Law Firm is this firm", fn: "mentionsOwnFirm", args: [OTHER_LAW_FIRM, FIRM], want: true },
+  { name: "provider call is recognized", fn: "mentionsMedicalProvider", arg: PROVIDER, want: true },
+  { name: "misheard firm name is not a provider", fn: "mentionsMedicalProvider", arg: OTHER_LAW_FIRM, want: false },
   { name: "exact firm name is this firm", fn: "mentionsOwnFirm", args: ["Liz from Ramos James Law left a message for the client.", FIRM], want: true },
 ];
 

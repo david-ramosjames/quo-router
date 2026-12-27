@@ -34,6 +34,9 @@ const harness = [
   grab("looksLikeOutboundVoicemail"),
   grab("shouldIgnoreOutboundExclude"),
   grab("classificationFromReply"),
+  grab("mentionsMedicalProvider"),
+  grab("PROVIDER_OR_INSURER_CONTACT"),
+  grab("knownBusinessClass"),
   `const BUCKET_LABEL = { insurance: "Excluded · Insurance company", non_pi: "Lead · Outside practice", return_call: "Return call" };`,
   grab("classifyLead"),
   `export { classifyLead, setStub };`,
@@ -91,8 +94,16 @@ const CASES = [
   { name: "open client asking about settlement", want: "not_lead",
     contactName: "Robert Diaz 1540",
     summary: "Client called asking when his settlement check will be disbursed and whether his paralegal Jessica received the lien reduction." },
-  { name: "medical provider records request", want: "not_lead",
+  { name: "medical provider records request", want: "not_lead", bucket: "insurance",
     summary: "Caller from Austin Physical Therapy asking where to send billing records and whether the firm received the last statement." },
+  { name: "medical provider naming the firm is insurance", want: "not_lead", bucket: "insurance",
+    summary: "Daniella from Khit Chiropractic called Ramos James Law regarding patient Eduardo Tristan, who has been noncompliant with treatment. Giselle will inform the case manager." },
+  { name: "saved chiropractor contact with an empty call is insurance", want: "not_lead", bucket: "insurance",
+    knownBusiness: true, contactName: "Khit Chiro (North Location)",
+    summary: "This call had no actionable details to summarize." },
+  { name: "saved sales contact stays vendor", want: "not_lead", bucket: "vendor",
+    knownBusiness: true, contactName: "Megan Vaughn Uveo sales",
+    summary: "Megan called about a demo." },
   { name: "opposing counsel", want: "not_lead",
     summary: "Attorney from another firm called about scheduling mediation and confirming the deposition date for the opposing party." },
   { name: "outbound staff with firm name misheard is not insurance", want: "not_lead",
@@ -125,14 +136,14 @@ let pass = 0;
 const failures = [];
 
 for (const c of CASES) {
-  mod.setStub({ contactName: c.contactName, activeClient: c.activeClientNote });
+  mod.setStub({ contactName: c.contactName, activeClient: c.activeClientNote, knownBusiness: c.knownBusiness });
   const payload = { data: { object: { summary: c.summary } } };
   const got = await mod.classifyLead(
     FIRM, payload, c.from || "+15124508938", c.to || LEADS_LINE, c.cached || null,
   );
   // Map the returned label back to the model's own vocabulary.
   const actual = got.isQualified ? "qualified_lead" : got.isLead ? "lead" : "not_lead";
-  const ok = actual === c.want;
+  const ok = actual === c.want && (!c.bucket || got.bucket === c.bucket);
   ok ? pass++ : failures.push({ ...c, actual });
   console.log(`${ok ? "PASS" : "FAIL"}  ${c.name}\n      want=${c.want} got=${actual} (label: ${got.label})`);
 }

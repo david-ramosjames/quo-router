@@ -254,6 +254,7 @@ function makeFirm(firmId, config, storedSecrets = {}) {
     ...resolveFirmSecrets(firmId, storedSecrets),
     // Per-firm state
     contactsCache: new Map(),
+    contactCompanyCache: new Map(),
     quoUsersCache: new Map(),
     slackChannels: new Map(),
     slackUsers: new Map(),
@@ -1125,6 +1126,7 @@ async function loadQuoContacts(firm) {
         const phoneNumbers = contact.defaultFields?.phoneNumbers || [];
         for (const phone of phoneNumbers) {
           if (phone.value) firm.contactsCache.set(phone.value, name);
+          if (phone.value && contact.defaultFields?.company) firm.contactCompanyCache?.set(phone.value, String(contact.defaultFields.company));
         }
       }
       totalLoaded += contacts.length;
@@ -2934,6 +2936,30 @@ async function insertInteraction(firm, rec) {
   } catch (err) {
     console.error(`[${firm.id}][follow-up] Insert error:`, err.message);
     return { inserted: false, error: err.message };
+  } finally {
+    if (client) { try { await client.end(); } catch { /* ignore */ } }
+  }
+}
+
+const TAGGED_CALL_CLASSES = new Set(["insurance", "vendor", "spam", "employment", "other_law_office", "wrong_number"]);
+
+/** Keep this call's non-lead class on its interaction so Intake Manager can tag the CallRail call. */
+async function rememberCallClass(firm, callId, bucket, startedAt, durationSeconds) {
+  if (!firm.caseDbUrl || !TAGGED_CALL_CLASSES.has(bucket)) return;
+  const table = firm.intakeConfig?.interactionsTable || "public.intake_interactions";
+  if (!/^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?$/i.test(table)) return;
+  let client;
+  try {
+    client = await connectCaseDb(firm);
+    const existing = await tableColumns(firm, client, table);
+    if (!existing.has("data")) return;
+    const started = startedAt && Number.isFinite(Date.parse(startedAt)) ? new Date(startedAt).toISOString() : null;
+    await client.query(
+      `update ${table} set data = coalesce(data, '{}'::jsonb) || $2::jsonb where source_id = $1`,
+      [callId, JSON.stringify({ caller_class: bucket, started_at: started, duration_seconds: durationSeconds })],
+    );
+  } catch (err) {
+    console.error(`[${firm.id}][lead] Could not save the call class:`, err.message);
   } finally {
     if (client) { try { await client.end(); } catch { /* ignore */ } }
   }
@@ -5149,6 +5175,35 @@ function shouldIgnoreOutboundExclude(bucket) {
   ].includes(bucket);
 }
 
+const PROVIDER_OR_INSURER_CONTACT = /\b(?:insur\w*|insurnace|ins\.?|claims?|subro\w*|mutual|sedgwick|broadspire|gallagher bassett|blue cross|tricare|medicaid|medicare|chiro\w*|quiro|quiropr\w*|clinic\w*|medical|medicine|health\s?care|telehealth|hospital|imaging|radiology|mri|ortho\w*|spine|pain|tbi|rehab\w*|physio\w*|physical therapy|physicians?|surgery|surgical|injury (?:center|clinic)|accident (?:injury )?center|pharmacy|counseling|neurolog\w*|movedocs|procare|lhi|seton|synergex\w*)\b/i;
+
+/** What kind of non-lead a saved contact is. Null when nothing shows it. */
+async function knownBusinessClass(firm, contactName, company, text, outbound) {
+  const who = [contactName, company].filter(Boolean).join(" ");
+  if (/\bspam\b/i.test(who)) return "spam";
+  if (/\b(?:law firm|law offices?|lawyers?|pllc|llp)\b/i.test(who) && !PROVIDER_OR_INSURER_CONTACT.test(who)) return "other_law_office";
+  if (PROVIDER_OR_INSURER_CONTACT.test(who) || namesMajorInsurer(who)) return "insurance";
+  if (/\b(?:vendor|sales|marketing|google|listing|web ?design\w*)\b/i.test(who)) return "vendor";
+  if (looksLikeInsuranceCompanyCall(text, outbound)) return "insurance";
+  if (!llmConfigured()) return null;
+  const summary = /no actionable details|nothing to summarize|no details to summarize|no transcript received/.test(text) ? "" : text;
+  if (!summary && !company) return null;
+  const reply = await llmText({
+    label: `${firm.id}][known-contact`,
+    maxTokens: 20,
+    system: `A saved contact of ${firm.name}, a ${firm.practiceArea} law firm, was on a call. Say what this contact is.
+- "insurance": an insurance company, claims office, adjuster, subrogation company, or a medical provider (clinic, chiropractor, hospital, imaging, therapy, doctor's office, medical records or billing).
+- "vendor": a business selling or supplying services to the firm: marketing, software, web design, leads, cleaning, court reporting, and similar.
+- "other_law_office": another law firm or attorney.
+- "spam": a robocall or scam.
+- "unknown": a private person, a client or relative, or not enough to tell.
+Reply with ONLY one of those words.`,
+    user: `Contact name: ${contactName}${company ? `\nCompany: ${company}` : ""}\nDirection: ${outbound ? "the firm called them" : "they called the firm"}\nCall summary:\n${summary || "(none)"}`,
+  });
+  const kind = String(reply || "").toLowerCase().match(/other_law_office|insurance|vendor|spam|unknown/)?.[0];
+  return kind && kind !== "unknown" ? kind : null;
+}
+
 async function classifyLead(firm, payload, phoneFrom, phoneTo, cached) {
   const phones = [phoneFrom, phoneTo].filter(Boolean);
   let activeClientMayBeNewMatter = false;
@@ -5175,8 +5230,15 @@ async function classifyLead(firm, payload, phoneFrom, phoneTo, cached) {
       return { isLead: false, isQualified: false, bucket: "existing_client", label: "Excluded · Existing client" };
     }
     if (isKnownBusiness(firm, phone)) {
-      console.log(`[${firm.id}][lead] Skipping — known business: ${getContactName(firm, phone)}`);
-      return { isLead: false, isQualified: false, bucket: "vendor", label: "Excluded · Vendor" };
+      const contactName = getContactName(firm, phone);
+      console.log(`[${firm.id}][lead] Skipping — known business: ${contactName}`);
+      const outboundCall = ["outgoing", "outbound"].includes(String(cached?.direction || "").toLowerCase())
+        || isOwnLine(firm, phoneFrom);
+      const company = firm.contactCompanyCache?.get(phone) || "";
+      const kind = await knownBusinessClass(firm, contactName, company, extractText(payload), outboundCall);
+      if (kind) return { isLead: false, isQualified: false, bucket: kind, label: BUCKET_LABEL[kind] };
+      // Still kept off leads, but with no evidence of what it is there is no CallRail tag.
+      return { isLead: false, isQualified: false, bucket: "vendor", label: "Excluded · Vendor", untagged: true };
     }
   }
 
@@ -5234,10 +5296,10 @@ Classify each call into ONE of these categories:
 - "non_pi": an INBOUND person who called the firm asking for a lawyer OUTSIDE ${firm.practiceArea}, such as immigration, criminal defense, family law, divorce, or child support. This is still a lead. Never use "non_pi" for an insurance company, an adjuster, or the firm calling a carrier about a client's claim.
 - "return_call": the caller is continuing a matter this firm already has, returning a call, or asking for a call back on an existing intake. Not a brand-new incident.
 - "spam": an INBOUND robocall or automated system calling the firm. Never use this when the firm placed the call, when nobody connected, or when the summary says there were no details to summarize.
-- "vendor": a sales pitch, a marketing call, a recruiter selling services, or a medical provider calling about records, billing, or appointments.
+- "vendor": a sales pitch, a marketing call, or a recruiter selling services. A medical provider is not a vendor.
+- "insurance": an insurance company, claims office, adjuster, or medical provider on the call — inbound or the firm calling them — about a claim, records, billing, appointments, a demand, subrogation, or filing/reporting a claim. Someone calling FROM State Farm, AAA, Progressive, GEICO, USAA, or any other carrier is insurance, even when they leave a message about an existing client. A chiropractor, clinic, or other medical provider calling about a patient or an existing client is insurance. Staff calling a carrier is insurance, not a lead.
 - "employment": someone asking about a job at the firm.
 - "existing_client": someone with an open matter at this firm calling about that matter.
-- "insurance": an insurance company, claims office, or adjuster on the call — inbound or the firm calling them — about a claim, a demand, subrogation, or filing/reporting a claim. Someone calling FROM State Farm, AAA, Progressive, GEICO, USAA, or any other carrier is insurance, even when they leave a message about an existing client. Staff calling a carrier is insurance, not a lead.
 - "other_law_office": an INBOUND call from another law firm, opposing counsel, co-counsel, or a mediator. Never use this when the firm dialed out or left a voicemail.
 - "wrong_number": the caller reached the firm by mistake.
 
@@ -5249,9 +5311,9 @@ Signals that this IS a lead — any one of these is enough:
 - A FORMER client whose prior matter is closed is calling about a NEW incident
 
 Use the exclude words for calls that are not someone seeking legal help:
-- "insurance": adjusters and insurance companies (Progressive, USAA, GEICO, State Farm, AAA) calling the firm, including to leave a message or ask about an existing client. Also the firm calling a carrier to open, report, or follow up on a claim. A person who merely has that insurer is not insurance.
+- "insurance": adjusters and insurance companies (Progressive, USAA, GEICO, State Farm, AAA) calling the firm, including to leave a message or ask about an existing client. Also the firm calling a carrier to open, report, or follow up on a claim. A medical provider, clinic, or chiropractor calling about records, billing, appointments, or a patient is insurance. A person who merely has that insurer is not insurance.
 - "other_law_office": other law firms, opposing counsel, co-counsel, or a mediator calling IN to this firm. Never when this firm placed the call or left a voicemail.
-- "vendor": medical providers calling about records, billing, or appointments; sales, marketing, recruiting, and press
+- "vendor": sales, marketing, recruiting, and press
 - "spam": inbound robocalls and automated systems calling the firm. Not an outbound call. Not a call that did not connect.
 - "wrong_number": the caller wanted someone else
 - "employment": a job inquiry
@@ -5270,8 +5332,8 @@ CRITICAL RULES:
 - If the firm dialed out, this is not spam, not a robocall, not a wrong number, not another law office, not a vendor, and not employment. If they did not reach anyone or only left a voicemail, do not use any exclude word and do not call it a lead.
 - If the firm placed the call to an insurance company, or the summary is staff filing, opening, or following up on a client's claim with a carrier, this is "insurance". Never "non_pi" or "qualified_lead". The firm calling State Farm, Progressive, GEICO, USAA, or any carrier is case work on a client, not a new lead.
 - If an insurance representative, adjuster, or someone from a named carrier (State Farm, AAA, Progressive, and similar) called the firm, this is "insurance" even when Sona or voicemail took the call, and even when they mention an existing client or a claim number. Never "qualified_lead", "existing_client", or "non_pi".
-- An intake that names the other driver's carrier, a claim number, or the adjuster's name is still a lead when the caller is the injured person or someone calling for them. "Adjuster: Roger Carter" in the notes is a fact collected during intake. Answer "insurance" only when the adjuster or the insurance company is the one on the call, or when this firm called the carrier.
-- Only answer "insurance" when an insurance company or adjuster is actually identified. A misspelling of this firm's name is this firm, not an insurer and not another law office. If you are not sure it is a carrier, do not use "insurance".
+- An intake that names the other driver's carrier, a claim number, or the adjuster's name is still a lead when the caller is the injured person or someone calling for them. "Adjuster: Roger Carter" in the notes is a fact collected during intake. Answer "insurance" only when the adjuster, the insurance company, or a medical provider is the one on the call, or when this firm called them.
+- Answer "insurance" when an insurance company, adjuster, or medical provider is actually the one on the call. A misspelling of this firm's name is this firm, not an insurer and not another law office. If you are not sure it is a carrier or a provider, do not use "insurance".
 
 Respond with ONLY one of these words: "qualified_lead", "non_pi", "return_call", "spam", "vendor", "employment", "existing_client", "insurance", "other_law_office", "wrong_number". No explanation.`;
 
@@ -5284,7 +5346,7 @@ Respond with ONLY one of these words: "qualified_lead", "non_pi", "return_call",
     const contactName = outside ? getContactName(firm, outside) : null;
     const contextLines = [
       lineLabel ? `Firm line involved: "${lineLabel}"` : null,
-      outbound ? "This call was placed BY the firm (outbound). The firm is following up on a client or doing case work. Do not classify it as spam, a robocall, a wrong number, another law office, a vendor, employment, or a lead. Speech-to-text on an outbound voicemail often invents another firm name — that is still this firm calling out. Only answer \"insurance\" if an insurance company or adjuster is actually on the call." : null,
+      outbound ? "This call was placed BY the firm (outbound). The firm is following up on a client or doing case work. Do not classify it as spam, a robocall, a wrong number, another law office, a vendor, employment, or a lead. Speech-to-text on an outbound voicemail often invents another firm name — that is still this firm calling out. Only answer \"insurance\" if an insurance company, adjuster, or medical provider is actually on the call." : null,
       activeClientMayBeNewMatter
         ? "The outside number belongs to an ACTIVE client of this firm, but the summary may describe a NEW or ADDITIONAL accident. Answer \"qualified_lead\" or \"non_pi\" if it might be a new incident. Answer \"existing_client\" only when the call is clearly about the matter already open."
         : null,
@@ -5307,7 +5369,7 @@ Respond with ONLY one of these words: "qualified_lead", "non_pi", "return_call",
     const parsed = classificationFromReply(reply);
     if (parsed) {
       if (parsed.bucket === "insurance" && !looksLikeInsuranceCompanyCall(text, outbound)
-        && mentionsOwnFirm(text, firm) && !namesMajorInsurer(text)) {
+        && mentionsOwnFirm(text, firm) && !namesMajorInsurer(text) && !mentionsMedicalProvider(text)) {
         console.log(`[${firm.id}][lead] Own-firm name is not insurance`);
         return outbound
           ? { isLead: false, isQualified: false, bucket: null, label: "No (Outbound)" }
@@ -5408,6 +5470,11 @@ function looksLikeInsuranceCompanyCall(text, outbound = false) {
   ) return true;
   // Firm dialed out and the summary is about a claim/carrier — client follow-up.
   return /\b(claim|policy|carrier|insurance company|adjuster)\b/i.test(t);
+}
+
+// Only lifts the own-firm-name guard after the model already said insurance.
+function mentionsMedicalProvider(text) {
+  return /\b(?:medical|clinic\w*|cl[ií]nica|chiro\w*|quiropr\w*|hospital|imaging|radiology|mri|ortho\w*|spine|pain (?:management|relief|specialists?)|tbi|rehab\w*|physio\w*|physical therapy|physicians?|doctor'?s office|surgery|surgical|injury (?:center|clinic)|pharmacy|patients?|pacientes?|records|billing|letter of protection|lop|lien)\b/i.test(String(text || ""));
 }
 
 const FILTERING_BUCKETS = new Set([
@@ -6061,6 +6128,7 @@ async function handleCallSummary(firm, req, res) {
           direction: cached?.direction || call.direction,
           answeredBy: cached?.answeredBy || call.answeredBy,
           userId: cached?.userId || call.userId,
+          createdAt: cached?.createdAt || call.createdAt || null,
         };
         // Extract duration from the API call if not already set
         if (callDurationSeconds == null) {
@@ -6408,6 +6476,9 @@ async function handleCallSummary(firm, req, res) {
           caseType: bucket === "return_call",
         }).catch((err) => console.error(`[${firm.id}][history] Error:`, err.message));
       }
+    }
+    if (isInbound && callId && bucket && !(classified.untagged && bucket === "vendor")) {
+      await rememberCallClass(firm, callId, bucket, cached?.createdAt || null, callDurationSeconds);
     }
   } catch (err) {
     console.error(`[${firm.id}][call-summary] Error:`, err.message);
