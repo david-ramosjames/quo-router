@@ -7,6 +7,7 @@ import { fileURLToPath } from "url";
 import { absorbLeadChannel, nextSequence, phoneSignedRecently } from "./lead-channel.js";
 import { loadStaffDirectory, matchStaff, staffPromptLine } from "./staff-directory.js";
 import { isLegalAssistantSeat, legalAssistantFromTranscript, legalAssistantPeople } from "./shared-seat.js";
+import { CASE_TYPE_RULES, CASE_TYPE_SCHEMA, caseKindFromNarrative, caseTypeFor, knownCaseType } from "./case-type.js";
 import {
   normalizePhoneStaff,
   parsePhoneStaffText,
@@ -1321,8 +1322,9 @@ const INTAKE_TOOL_SCHEMA = {
       health_insurance: { type: ["string", "null"] },
     } },
     notes: { type: ["string", "null"] },
+    case_type: CASE_TYPE_SCHEMA,
   },
-  required: [],
+  required: ["case_type"],
 };
 
 // Maps the extraction schema onto flat table columns, so the intake row is a
@@ -1409,24 +1411,6 @@ const INTAKE_COLUMNS = [
 
 function blankLabel(value) {
   return !String(value ?? "").trim() || /^(null|undefined|none|unknown|n\/a|na|incorrect text|-)$/i.test(String(value).trim());
-}
-
-function caseKindFromNarrative(text) {
-  const body = String(text || "");
-  if (/\b(?:child abuse|sexual assault|molest)\b/i.test(body)) return "Sexual Assault / Child Abuse";
-  if (/\bdog bite|bitten by (?:a |the )?(?:\w+ )?dog|attacked by (?:a |the )?(?:\w+ )?dogs?\b/i.test(body)) return "Dog Bite";
-  if (/\bwrongful death\b/i.test(body)) return "Wrongful Death";
-  if (/\b(?:medical malpractice|med\s*mal|surgical error)\b/i.test(body)) return "MedMal";
-  if (/\bworkers?'?\s*comp(?:ensation)?\b/i.test(body)) return "Workers Comp";
-  if (/\b(?:work(?:place)? (?:accident|injury)|injured at work)\b/i.test(body)) return "Work Injury";
-  if (/\b(?:18-?\s*wheeler|tractor-?trailer|commercial truck|truck accident)\b/i.test(body)) return "Commercial / 18 Wheeler";
-  if (/\b(?:pedestrian|bicycle|scooter)\b/i.test(body)) return "Pedestrian / Bicycle / Scooter";
-  if (/\b(?:no injuries|property damage only)\b/i.test(body)) return "No Injuries / Property Damage";
-  if (/\b(?:car accident|auto accident|rear-?ended|motorcycle|other driver|hit and run)\b/i.test(body)) return "Auto Accident";
-  if (/\b(?:slip(?:ped)? and fall|premises liability|wet floor)\b/i.test(body)) return "Premises Liability";
-  if (/\b(?:immigration|divorce|child support|criminal defense|family law)\b/i.test(body)) return "Non-PI Legal Matter";
-  if (/\b(?:injur(?:y|ed|ies)|hurt)\b/i.test(body)) return "Other Injury";
-  return null;
 }
 
 function coerceColumnValue(raw, type) {
@@ -1558,10 +1542,90 @@ async function extractIntake(firm, text, ctx = {}) {
 
 ${intakeSourceContext(ctx)}
 
+${CASE_TYPE_RULES}
+
 For the client's home address: put the full address as spoken in client.address, AND split what was actually given into street_address / address_city / address_state / address_zip / address_country. Only fill the parts that were stated — if they only said "Austin, Texas", set address_city and address_state and leave street_address, address_zip and address_country null. Do not infer a state from a city, a ZIP from a city, or a country from anything.${staffLine}`,
     user: `Source:\n${text}`,
   });
   return sanitizeExtractedClient(extracted, text, ctx);
+}
+
+/** Case type for a call that did not go through the intake extraction. */
+async function extractCaseType(firm, summary, transcript) {
+  if (!llmConfigured()) return caseKindFromNarrative(summary);
+  const result = await llmExtract({
+    label: `${firm.id}][case-type`,
+    name: "case_type",
+    description: "The kind of legal matter on one call",
+    maxTokens: 80,
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: { case_type: CASE_TYPE_SCHEMA },
+      required: ["case_type"],
+    },
+    system: `You read one call to a Texas personal injury firm.\n${CASE_TYPE_RULES}`,
+    user: consultationSource(summary, transcript),
+  });
+  return caseTypeFor(result, summary);
+}
+
+/** Fill a blank case type on one open lead. A value already there stays. */
+async function stampLeadCaseType(client, leadId, caseType, callId) {
+  if (!leadId || !caseType) return;
+  const updated = await client.query(
+    `update public.leads
+     set case_type = $2
+     where id = $1
+       and (case_type is null or btrim(case_type) = '' or lower(btrim(case_type)) in ('other', 'null'))
+       and case_id is null
+       and coalesce(signed_case, false) = false
+       and lead_status not in ('Signed', 'Promoted', 'Lost', 'Referred')`,
+    [leadId, caseType],
+  );
+  if (!updated.rowCount) return;
+  await client.query(
+    `insert into public.lead_events (lead_id, event_type, actor, payload)
+     values ($1, 'case_type', 'quo-router', $2::jsonb)`,
+    [leadId, JSON.stringify({ case_type: caseType, call_id: callId || null })],
+  );
+}
+
+/** Replace an automatic Other Injury or TBD with a more specific type from a later read. */
+async function refineLeadCaseType(client, leadId, current, caseType, callId) {
+  if (!["Other Injury", "TBD"].includes(current) || !caseType || caseType === current) return;
+  if (caseType === "Other Injury" || caseType === "TBD") return;
+  const updated = await client.query(
+    `update public.leads
+     set case_type = $3
+     where id = $1 and case_type = $2
+       and case_id is null
+       and coalesce(signed_case, false) = false
+       and lead_status not in ('Signed', 'Promoted', 'Lost', 'Referred')
+       and exists (
+         select 1 from public.lead_events e
+         where e.lead_id = $1 and e.event_type = 'case_type' and e.actor = 'quo-router'
+           and e.payload->>'case_type' = $2
+       )
+       and not exists (
+         select 1 from public.lead_events e
+         where e.lead_id = $1 and e.actor like '%@%'
+           and e.event_type in ('lead_details', 'updated', 'created')
+           and (e.event_type <> 'updated' or e.payload ? 'case_type')
+       )`,
+    [leadId, current, caseType],
+  );
+  if (!updated.rowCount) return;
+  await client.query(
+    `insert into public.lead_events (lead_id, event_type, actor, payload)
+     values ($1, 'case_type', 'quo-router', $2::jsonb)`,
+    [leadId, JSON.stringify({ case_type: caseType, call_id: callId || null })],
+  );
+}
+
+function blankCaseType(value) {
+  const key = String(value ?? "").trim().toLowerCase();
+  return !key || key === "other" || key === "null";
 }
 
 // Which columns actually exist on a table (cached per firm+table). Used so the
@@ -1845,7 +1909,7 @@ const NEVER_OPEN_LEAD_BUCKETS = new Set([
 
 async function recordClassifiedCall(firm, {
   phone, bucket, summary, quoLink, callId, handledBy, arrival, slackPermalink,
-  outbound = false, preferredLanguage = null,
+  outbound = false, preferredLanguage = null, transcript = null,
 }) {
   handledBy = taggableOwner(handledBy);
   preferredLanguage = preferredLanguage === "en" || preferredLanguage === "es" ? preferredLanguage : null;
@@ -1998,6 +2062,9 @@ async function recordClassifiedCall(firm, {
            where id = $1`,
           [row.id, reason, summaryText, slackPermalink || null],
         );
+        if (blankCaseType(row.case_type)) {
+          await stampLeadCaseType(client, row.id, await extractCaseType(firm, summaryText, transcript), callId);
+        }
         await client.query(
           `insert into public.lead_events (lead_id, event_type, actor, payload)
            values ($1, 'close_suggested', 'quo-router', $2::jsonb)`,
@@ -2030,6 +2097,7 @@ async function recordClassifiedCall(firm, {
         );
         const id = inserted.rows[0]?.id;
         if (id) {
+          await stampLeadCaseType(client, id, await extractCaseType(firm, summaryText, transcript), callId);
           await client.query(
             `insert into public.lead_events (lead_id, event_type, actor, payload)
              values ($1, 'close_suggested', 'quo-router', $2::jsonb)`,
@@ -2151,7 +2219,7 @@ async function recordLeadDecision(firm, {
   if (bucket) {
     await recordClassifiedCall(firm, {
       phone, bucket, summary, quoLink, callId, handledBy, arrival, slackPermalink, outbound,
-      preferredLanguage,
+      preferredLanguage, transcript,
     });
     return null;
   }
@@ -2166,7 +2234,7 @@ async function recordLeadDecision(firm, {
       label: `${firm.id}][lead-score`,
       name: "score_lead",
       description: "Grade and sentiment for one lead call",
-      maxTokens: 400,
+      maxTokens: 450,
       schema: {
         type: "object",
         additionalProperties: false,
@@ -2179,8 +2247,9 @@ async function recordLeadDecision(firm, {
           not_a_lead_reason: { type: ["string", "null"] },
           not_interested: { type: "boolean" },
           consultation: { type: "boolean" },
+          case_type: CASE_TYPE_SCHEMA,
         },
-        required: ["grade", "grade_reason", "sentiment", "sentiment_reason", "not_a_lead", "not_a_lead_reason", "not_interested", "consultation"],
+        required: ["grade", "grade_reason", "sentiment", "sentiment_reason", "not_a_lead", "not_a_lead_reason", "not_interested", "consultation", "case_type"],
       },
       system: `You score one call for a Texas personal injury firm.
 grade is the personal-injury strength of the case, not how far the lead has gotten. A is a clear injury matter such as a car, truck, motorcycle, pedestrian, or workplace injury. B is a possible but thin injury. C is no injury or a matter outside personal injury. Use null only when the call has no facts. A work injury is not grade C only because workers' compensation is involved.
@@ -2188,6 +2257,7 @@ sentiment is how the person sounds about moving forward: positive, neutral, or n
 not_a_lead is true only when this call is not someone seeking legal help: spam, a vendor, an employment inquiry, an existing client, an insurance company, another law office, or a wrong number. It is false when the person wants legal help, including immigration, criminal, family, or any other matter outside personal injury. Those are still leads. A workplace injury, work accident, or workers' compensation question is a lead even when the team has not consulted yet, workers' compensation insurance exists, or no other driver was involved. It is false when there is a possible injury, even a thin one, or when the call does not say. Do not mark not_a_lead because the caller is unsure or the firm still needs facts.
 not_interested is true only when the caller rejects the firm or says they are no longer interested. It is false when they are unsure, shopping, or still willing to talk.
 consultation is true only when this call itself was a meaningful discussion of the potential case. Use the transcript when it is present. Look for a substantive exchange about the incident, who was responsible, the injuries, and treatment. Not every one of those topics has to come up, but enough of them must be discussed that this was a real case conversation. Naming an injury, asking one or two questions, or a short injury-related call is not enough. It is false for a brief workers' compensation inquiry that is referred out without that discussion, and for any call whose only outcome is an immediate referral. It is false for a missed call, a voicemail, a call that only scheduled a later consultation, or a call that never became a real conversation. Scheduling a consultation is not the consultation. Whether the firm wants the case is not the consultation. When no transcript is available, do not treat a summary that only lists an injury as a consultation.
+${CASE_TYPE_RULES}
 Reasons are one short sentence each. Do not invent facts.`,
       user: consultationSource(sourceText, transcript),
     });
@@ -2280,7 +2350,7 @@ Reasons are one short sentence each. Do not invent facts.`,
       // Keep the signed status, and fill only the intake facts that are still blank.
       if (existing.signed_case || existing.case_id || ["Promoted", "Signed"].includes(existing.lead_status)) {
         const detailLine = summaryText ? `Call: ${summaryText}` : null;
-        const caseKind = caseKindFromNarrative(sourceText);
+        const caseKind = caseTypeFor(score, sourceText);
         await client.query(
           `update public.leads set
              summary = coalesce(summary, $2),
@@ -2358,6 +2428,9 @@ Reasons are one short sentence each. Do not invent facts.`,
           preferredLanguage,
         ],
       );
+      if (!flagged && blankCaseType(existing.case_type)) {
+        await stampLeadCaseType(client, existing.id, caseTypeFor(score, sourceText), callId);
+      }
       await suggestPriority(existing.id);
       if (suggestion) {
         await client.query(
@@ -2424,6 +2497,7 @@ Reasons are one short sentence each. Do not invent facts.`,
     );
     const id = inserted.rows[0]?.id;
     if (!id) return null;
+    if (!flagged) await stampLeadCaseType(client, id, caseTypeFor(score, sourceText), callId);
     await suggestPriority(id);
     if (suggestion) {
       await client.query(
@@ -2534,9 +2608,9 @@ async function rememberClientName(firm, { callId, phone, clientName, staffName, 
   }
 }
 
-async function stampKnownFacts(firm, { callId, phone, narrative }) {
+async function stampKnownFacts(firm, { callId, phone, narrative, extracted = null }) {
   const phoneE164 = leadPhoneE164(phone);
-  const kind = caseKindFromNarrative(narrative);
+  const kind = caseTypeFor(extracted, narrative);
   if (!callId && !phoneE164) return;
   let client;
   try {
@@ -2557,15 +2631,21 @@ async function stampKnownFacts(firm, { callId, phone, narrative }) {
       [callId, phoneE164],
     );
     if (!kind) return;
-    await client.query(
-      `update public.leads
-       set case_type = $3
-       where ($1::text is not null and intake_call_id = $1 or $2::text is not null and phone_e164 = $2)
-         and (case_type is null or btrim(case_type) = '' or lower(btrim(case_type)) in ('other','null'))
-         and case_id is null
-         and lead_status is distinct from 'Promoted'`,
-      [callId, phoneE164, kind],
+    const found = await client.query(
+      `select id, case_type from public.leads
+       where ($1::text is not null and intake_call_id = $1)
+          or ($2::text is not null and phone_e164 = $2 and lead_status not in ('Lost', 'Referred'))
+       order by case when intake_call_id = $1 then 0 else 1 end, created_at desc
+       limit 1`,
+      [callId || null, phoneE164],
     );
+    const lead = found.rows[0];
+    if (!lead) return;
+    if (blankCaseType(lead.case_type)) {
+      await stampLeadCaseType(client, lead.id, kind, callId);
+      return;
+    }
+    await refineLeadCaseType(client, lead.id, lead.case_type, kind, callId);
   } finally {
     if (client) { try { await client.end(); } catch { /* ignore */ } }
   }
@@ -2597,6 +2677,8 @@ async function runIntake(firm, {
   });
   if (!extracted) {
     console.warn(`[${firm.id}][intake] Nothing extracted for ${callId}`);
+    await stampKnownFacts(firm, { callId, phone: externalPhone, narrative: summaryText })
+      .catch((err) => console.error(`[${firm.id}][intake] Could not copy the known name and case type:`, err.message));
     return;
   }
   const staff = await loadStaffDirectory(firm).catch((err) => {
@@ -2629,6 +2711,7 @@ async function runIntake(firm, {
     callId,
     phone: externalPhone || phone,
     narrative: [summaryText, extracted.accident?.description].filter(Boolean).join("\n"),
+    extracted,
   }).catch((err) => console.error(`[${firm.id}][intake] Could not copy the known name and case type:`, err.message));
   if (!inserted) {
     console.log(`[${firm.id}][intake] ${callId} already recorded — skipping`);
@@ -2898,7 +2981,7 @@ async function findClientMatter(firm, phone) {
 // is promoted. SMS Follow-Up sends through Quo, so those texts arrive here too.
 // Outbound callbacks still fill the form when the conversation is about the
 // lead. Firm-sent referrals/declines do not — those facts are not the client's.
-async function captureFollowUp(firm, { phone, type, direction, sourceId, content, transcript, quoLink, slackPermalink, extractText, data }) {
+async function captureFollowUp(firm, { phone, type, direction, sourceId, content, transcript, quoLink, slackPermalink, extractText, data, caseType = false }) {
   if (!sourceId) return;
   const matter = await findClientMatter(firm, phone);
   const window = getFollowUpWindow(firm, phone);
@@ -2931,6 +3014,21 @@ async function captureFollowUp(firm, { phone, type, direction, sourceId, content
     staffName: staffHit ? staffHit.name : null,
     evidence: heardName ? `Heard ${heardName}` : null,
   }).catch((err) => console.error(`[${firm.id}][lead] Name check failed:`, err.message));
+  const followUpType = knownCaseType(extracted.case_type);
+  if (caseType && followUpType && matter?.leadId) {
+    let caseClient;
+    try {
+      caseClient = await connectCaseDb(firm);
+      const found = await caseClient.query(`select case_type from public.leads where id = $1`, [matter.leadId]);
+      const current = found.rows[0]?.case_type;
+      if (found.rows[0] && blankCaseType(current)) await stampLeadCaseType(caseClient, matter.leadId, followUpType, sourceId);
+      else if (found.rows[0]) await refineLeadCaseType(caseClient, matter.leadId, current, followUpType, sourceId);
+    } catch (err) {
+      console.error(`[${firm.id}][lead] Could not save the case type:`, err.message);
+    } finally {
+      if (caseClient) { try { await caseClient.end(); } catch { /* ignore */ } }
+    }
+  }
   const added = await mergeIntoIntake(firm, intakeCallId, extracted);
   if (added > 0) {
     console.log(`[${firm.id}][intake] Merged ${added} field(s) into intake ${intakeCallId}`);
@@ -6242,6 +6340,7 @@ async function handleCallSummary(firm, req, res) {
         arrival: sona ? "sona" : "human_call",
         slackPermalink: slackMessagePermalink,
         outbound: !isInbound,
+        transcript,
       }).catch((err) => console.error(`[${firm.id}][lead] Error:`, err.message));
     }
     const matter = await findClientMatter(firm, externalPhone);
@@ -6283,6 +6382,7 @@ async function handleCallSummary(firm, req, res) {
         content: summaryText, transcript, quoLink: deepLink,
         slackPermalink: slackMessagePermalink,
         extractText: [transcript, summaryText].filter(Boolean).join("\n\n"),
+        caseType: isQualified || bucket === "return_call",
       }).catch((err) => console.error(`[${firm.id}][history] Error:`, err.message));
     } else {
       await runIntake(firm, {
@@ -6297,6 +6397,7 @@ async function handleCallSummary(firm, req, res) {
           content: summaryText, transcript, quoLink: deepLink,
           slackPermalink: slackMessagePermalink,
           extractText: matter?.promoted ? "" : [transcript, summaryText].filter(Boolean).join("\n\n"),
+          caseType: bucket === "return_call",
         }).catch((err) => console.error(`[${firm.id}][history] Error:`, err.message));
       }
     }
