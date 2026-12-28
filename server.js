@@ -1604,7 +1604,7 @@ async function stampLeadCaseType(client, leadId, caseType, callId) {
 /** Replace an automatic Other Injury or TBD with a more specific type from a later read. */
 async function refineLeadCaseType(client, leadId, current, caseType, callId) {
   if (!["Other Injury", "TBD"].includes(current) || !caseType || caseType === current) return;
-  if (caseType === "Other Injury" || caseType === "TBD") return;
+  if (caseType === "Other Injury") return;
   const updated = await client.query(
     `update public.leads
      set case_type = $3

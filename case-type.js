@@ -9,7 +9,6 @@ export const CASE_TYPES = [
   "Work Injury",
   "Wrongful Death",
   "Non-PI Legal Matter",
-  "TBD",
 ];
 
 export const CASE_TYPE_SCHEMA = {
@@ -29,8 +28,7 @@ export const CASE_TYPE_RULES = `case_type is the kind of legal matter the caller
 - Wrongful Death: a death caused by someone else's negligence.
 - Other Injury: a physical injury that fits none of those.
 - Non-PI Legal Matter: a legal problem outside personal injury, such as criminal, immigration, family, divorce, custody, child support, employment discrimination, eviction, bankruptcy, fraud, traffic tickets, or a contract dispute.
-- TBD: medical malpractice, or a crash with property damage and no injury. Use TBD only for those.
-- null: the call does not say what the matter is.
+- null: the call does not say what the matter is, or it is medical malpractice, or a crash with property damage and no injury.
 Ignore examples staff or the AI assistant list when describing the firm's services, such as "if you were involved in a car accident or a slip and fall". Ignore an accident that is only mentioned in passing and is not the reason for the call.`;
 
 export function knownCaseType(value) {
@@ -52,12 +50,12 @@ export function caseKindFromNarrative(text) {
   if (/\b(?:child abuse|sexual assault|molest)\b/i.test(body)) return "Sexual Assault / Child Abuse";
   if (/\bdog bite|bitten by (?:a |the )?(?:\w+ )?dog|attacked by (?:a |the )?(?:\w+ )?dogs?\b/i.test(body)) return "Dog Bite";
   if (/\bwrongful death\b/i.test(body)) return "Wrongful Death";
-  if (/\b(?:medical malpractice|med\s*mal|surgical error)\b/i.test(body)) return "MedMal";
-  if (/\bworkers?'?\s*comp(?:ensation)?\b/i.test(body)) return "Workers Comp";
+  if (/\b(?:medical malpractice|med\s*mal|surgical error)\b/i.test(body)) return null;
+  if (/\bworkers?'?\s*comp(?:ensation)?\b/i.test(body)) return null;
   if (/\b(?:work(?:place)? (?:accident|injury)|injured at work)\b/i.test(body)) return "Work Injury";
   if (/\b(?:18-?\s*wheeler|tractor-?trailer|commercial truck|truck accident)\b/i.test(body)) return "Commercial / 18 Wheeler";
   if (/\b(?:pedestrian|bicycle|scooter)\b/i.test(body)) return "Pedestrian / Bicycle / Scooter";
-  if (/\b(?:no injuries|property damage only)\b/i.test(body)) return "No Injuries / Property Damage";
+  if (/\b(?:no injuries|property damage only)\b/i.test(body)) return null;
   if (/\b(?:car accident|auto accident|rear-?ended|motorcycle|other driver|hit and run)\b/i.test(body)) return "Auto Accident";
   if (/\b(?:slip(?:ped)?[\s-]*and[\s-]*fall|premises liability|wet floor)\b/i.test(body)) return "Premises Liability";
   if (NON_PI.test(body)) return "Non-PI Legal Matter";

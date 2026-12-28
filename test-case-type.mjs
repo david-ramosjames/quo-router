@@ -13,4 +13,6 @@ assert.equal(caseTypeFor({ case_type: null }, "car accident"), null);
 assert.equal(caseTypeFor({}, "car accident"), "Auto Accident");
 assert.equal(caseTypeFor(null, "car accident"), "Auto Accident");
 assert.equal(caseTypeFor({ case_type: "Something else" }, "dog bite"), "Dog Bite");
+assert.equal(caseKindFromNarrative("Caller wants help with medical malpractice."), null);
+assert.equal(caseKindFromNarrative("Car accident with no injuries."), null);
 console.log("ok");
